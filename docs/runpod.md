@@ -122,13 +122,23 @@ Jupyter/FileBrowser-пароли не нужны: этот репозитори�
 
 ## 5. Container Start Command
 
-```
-bash -c 'git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh'
+Поле принимает две формы. Голая строка записывается в **CMD** и передаётся
+аргументами образу, а у `runpod/comfyui` ENTRYPOINT — `/start.sh`, который аргументы
+игнорирует и поднимает Jupyter + свой ComfyUI с пустой папкой моделей. Поэтому нужен
+JSON, который задаёт entrypoint явно:
+
+```json
+{"entrypoint":["/bin/bash","-c"],"cmd":["git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh"]}
 ```
 
 Что делает: клонирует репозиторий в `/opt/ltx25` (container disk, не volume) и запускает
 `setup.sh`, который заканчивается `exec` в ComfyUI. `exec` важен: ComfyUI становится
-главным процессом, и SIGTERM от RunPod доходит до него.
+главным процессом, и SIGTERM от Runpod доходит до него.
+
+Если поле не примет JSON (в некоторых версиях консоли так), второй вариант — обернуть
+всё в `bash -c` строкой и дополнительно убедиться, что в UI выключены переключатели
+Jupyter: тогда `CMD` останется аргументом `/start.sh`, и это будет заметно по логам
+пода (вместо `[setup] модели: ...` пойдёт вывод `/start.sh`).
 
 Если репозиторий приватный — `git clone` попросит креды и упадёт. Варианты: сделать репозиторий
 публичным (секретов в нём нет) или использовать `https://<token>@github.com/...` в URL.

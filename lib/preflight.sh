@@ -161,6 +161,21 @@ ensure_layout() {
         "${STATE_ROOT}"/{output,input,temp,user/default/workflows}
 }
 
+# Частая ошибка: деплой без примонтированного volume — тогда модельный путь тихо
+# создаётся на контейнерном диске, туда уезжают 42 ГБ и всё это исчезает на Stop.
+check_model_mount() {
+    local root_dev dir_dev
+    root_dev="$(stat -c %d / 2>/dev/null || echo 0)"
+    dir_dev="$(stat -c %d "$MODEL_ROOT" 2>/dev/null || echo 1)"
+    ((root_dev == dir_dev)) || return 0
+
+    if [[ "$MODEL_ROOT" == /workspace-global/* ]]; then
+        warn "в ${MODEL_ROOT} нет примонтированного global volume — файлы уйдут на контейнерный диск и пропадут при остановке пода. Примонтируй volume в /workspace-global."
+    else
+        warn "${MODEL_ROOT} на одном устройстве с / (контейнерный диск): модели не переживут остановку пода. Проверь, что volume смонтирован."
+    fi
+}
+
 # Модели лежат на volume, код ComfyUI остаётся в образе — версия не дрейфует,
 # бут занимает секунды. is_default: true ставит наш путь первым в поиске.
 write_extra_paths() {

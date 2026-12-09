@@ -24,10 +24,10 @@
    либо network volume 100 ГБ на `/workspace`. Детали и цены — в [docs/runpod.md](docs/runpod.md).
 2. Взять образ `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`, container disk **40 ГБ**, GPU 48 ГБ, порт **8188**.
 3. Environment: `HF_TOKEN` (secret), `ENCODER=int8`, `PROMPT_ENHANCER=1`, `RESERVE_VRAM=1.5`.
-4. Container Start Command:
+4. Container Start Command — **JSON-форма**, не голая строка (пояснение в [docs/runpod.md](docs/runpod.md)):
 
-   ```bash
-   bash -c 'git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh'
+   ```json
+   {"entrypoint":["/bin/bash","-c"],"cmd":["git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh"]}
    ```
 
    Для приватного репозитория clone упадёт — либо сделай репозиторий публичным, либо

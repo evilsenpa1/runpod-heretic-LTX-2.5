@@ -50,6 +50,7 @@ check_cuda "$PY"
 check_gpu
 
 ensure_layout
+check_model_mount
 probe_move_mode
 
 missing="$(manifest_missing_bytes "${HERE}/lib/manifest.tsv")"
