@@ -11,20 +11,24 @@
 
 - GPU **48 ГБ** (L40S / RTX A6000 / RTX PRO 6000). Меньше 24 ГБ не поедет: только int8-трансформер весит 21.5 ГБ.
 - Хранилище на 42.7 ГБ моделей: **global volume** (первые 100 ГБ бесплатны, не привязан к датацентру).
-  Network volume **не нужен** — он привязывает под к одному ДЦ.
-- Локальный **volume disk** ~20 ГБ на `/workspace` — под outputs, input, temp, воркфлоу
-  и LoRA для тестов (global volume для этого не годится: нет atomic rename и прав).
+- `/workspace` (outputs, input, temp, воркфлоу, LoRA) — **container disk 40 ГБ**. Он эфемерный:
+  на Stop/restart стирается. Модели на global переживают, outputs надо скачать, LoRA — залить
+  заново. Если нужна персистентность `/workspace` — **network volume** (монтируется туда же,
+  но привязывает под к своему ДЦ, $0.07/ГБ/мес).
+  **Volume disk вместе с global volume API v2 не разрешает** (400): либо global, либо локальный диск.
 - **HF read-токен** и принятая лицензия на [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (кнопка *Agree and Access*): трансформер и VAE отдаются только авторизованным.
 - Образ ComfyUI с версией **≥ 0.35.0** (`LTXVDualCFGGuider`); проверено на серии
   `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`.
 
 ## Деплой
 
-1. Хранилище: global volume на `/workspace-global` (модели) + volume disk 20 ГБ на `/workspace`.
-   Network volume не нужен. Детали и цены — в [docs/runpod.md](docs/runpod.md).
+1. Хранилище: global volume на `/workspace-global` (модели), `/workspace` остаётся на container disk.
+   Network volume нужен только если хочешь сохранять outputs/LoRA между Stop. Детали — в
+   [docs/runpod.md](docs/runpod.md).
 2. Взять образ `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`, container disk **40 ГБ**, GPU 48 ГБ,
    порты **8188** (ComfyUI) и **8080** (FileBrowser для заливки LoRA).
 3. Environment: `HF_TOKEN` (secret), `ENCODER=int8`, `PROMPT_ENHANCER=1`, `RESERVE_VRAM=1.5`,
+   `MODEL_ROOT=/workspace-global/models`, `STATE_ROOT=/workspace/comfy`,
    `FILEBROWSER=1`, `FILEBROWSER_PASSWORD` (secret, 12+ символов), `LORA_NAME=<файл>`
    (последние три — по желанию, см. раздел [LoRA](#lora)).
 4. Container Start Command — **JSON-форма**, не голая строка (пояснение в [docs/runpod.md](docs/runpod.md)):
@@ -75,8 +79,9 @@ HF API (`/api/models/<repo>?blobs=true`), а не «примерно столь�
 
 ## LoRA
 
-Файлы `.safetensors` кладутся в `/workspace/loras` — это локальный volume disk
-(POSIX), поэтому новый файл виден ComfyUI после F5, без перезапуска пода.
+Файлы `.safetensors` кладутся в `/workspace/loras` — это container disk (POSIX),
+поэтому новый файл виден ComfyUI после F5, без перезапуска пода. На Stop папка
+стирается; после старта LoRA нужно залить заново (или подключить network volume).
 
 - **FileBrowser** (порт 8080): `https://<pod-id>-8080.proxy.runpod.net`, логин `admin`,
   пароль из `FILEBROWSER_PASSWORD`. Закинуть файл в `loras/`.
@@ -86,9 +91,10 @@ HF API (`/api/models/<repo>?blobs=true`), а не «примерно столь�
   `UNETLoader` и обоими `LTXVDualCFGGuider`. Для другого файла — один раз вручную:
   **Enter subgraph** → `LoraLoaderModelOnly` → MODEL от `UNETLoader` на вход, её
   MODEL — на гайдеры.
-- Вторая папка — `/workspace-global/models/loras` (переживает Terminate). Локальная
-  идёт первой, поэтому одноимённый файл из `/workspace/loras` выигрывает. Чтобы
-  сохранить LoRA навсегда: `cp /workspace/loras/x.safetensors /workspace-global/models/loras/`.
+- Если LoRA нужна между Stop — network volume 20 ГБ на `/workspace` (тогда под
+  привязан к ДЦ тома). Глобальная папка `/workspace-global/models/loras` тоже
+  существует, но hot-reload на object storage ненадёжен: листинг и mtime могут
+  отставать.
 - **Совместимость.** LoRA обучена под конкретную базу: файл с `ss_ltx_version: 2.3`
   и `ss_sd_model_name: ltx-2.3-22b-dev` на LTX-2.5 distilled может дать слабый
   эффект или не примениться. Трансформер здесь int8-convrot: применение LoRA к

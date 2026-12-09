@@ -4,38 +4,37 @@
 
 ## 1. Хранилище
 
-**Network volume не нужен** — и это важно: он привязывает под к одному датацентру, из-за
-чего потом приходится «гоняться за видеокартами». Наша схема: модели на global volume
-(он не привязан к региону), рабочая папка — на локальном volume disk.
+Схема: модели — на global volume (не привязан к ДЦ, первые 100 ГБ бесплатны),
+рабочая папка — на container disk. Volume disk (persistent) вместе с global volume
+API v2 **не разрешает** (400): «a volume disk cannot share a pod with network or
+global volumes». Поэтому либо global + container disk, либо network volume для
+`/workspace` (тогда под привязан к ДЦ), либо volume disk без global.
 
 ### Схема (рекомендуемая)
 
 | Что | Куда | Размер |
 |---|---|---|
 | Модели | **global volume** → mount path `/workspace-global` | 42.7 ГБ (`ENCODER=int8`) |
-| outputs, input, temp, воркфлоу | **volume disk** (локальный) → `/workspace` | 10–20 ГБ |
-| LoRA для тестов | **volume disk** → `/workspace/loras` | по факту (856 МБ на файл) |
+| outputs, input, temp, воркфлоу, LoRA | **container disk** → `/workspace` | ~28 ГБ свободно из 40 |
 | образ ComfyUI + зависимости | container disk | 40 ГБ |
 
 Env: `MODEL_ROOT=/workspace-global/models`, `STATE_ROOT=/workspace/comfy`.
 
-Volume disk живёт вместе с подом: на Terminate пропадает (скачивать результаты заранее),
-на Stop сохраняется. Зато он не мешает ставить под в любой датацентр, где сейчас есть
-подходящая карта.
+Container disk эфемерный: на Stop/restart `/workspace` стирается — outputs, LoRA и
+база FileBrowser пропадают. Модели на global остаются, повторно не качаются.
+Скачивай результаты до Stop, LoRA заливай заново. Если это неудобно — network
+volume 20–30 ГБ на `/workspace` (см. ниже): персистентно, но под привязан к ДЦ тома.
 
-Global volume — объектное хранилище: первые **100 ГБ бесплатны**, нет атомарного rename,
-нет прав на файлы, никаких блокировок, eventual consistency. Для чтения больших весов это
-ровно тот сценарий, под который он сделан; для temp/outputs — нет.
+Global volume — объектное хранилище: первые **100 ГБ бесплатны**, нет атомарного
+rename, прав на файлы, блокировок, eventual consistency. Для чтения больших весов
+это ровно тот сценарий, под который он сделан; для temp/outputs/venv — нет.
 
 Важно: mount path global volume задаётся при деплое (по умолчанию `/workspace`).
 Поставь `/workspace-global` вручную, иначе он займёт `/workspace`.
 
-Почему именно так — из документации Runpod: шаблоны, которые ставят Python-окружение
-в `/workspace`, с global volume не работают (среда требует chmod и atomic rename).
-Наш `setup.sh` **не** ставит venv на volume: ComfyUI и все зависимости живут в образе
-(в системном python3.12), на volume — только веса и результаты. Поэтому ограничение нас
-не касается, но `/workspace` всё равно должен быть нормальной ФС: ComfyUI пишет туда temp
-мелкими файлами и сохраняет видео.
+Почему не volume disk: 42.7 ГБ моделей + state требуют ≥60 ГБ, это $0.10/ГБ/мес в
+работе и **$0.20/ГБ/мес на Stop**; network volume дешевле ($0.07/ГБ/мес) и
+переживает Terminate. А вместе с global volume volume disk всё равно нельзя.
 
 Что скрипт делает сам:
 
@@ -60,22 +59,26 @@ Global volume — объектное хранилище: первые **100 ГБ
 
 ```bash
 ls /workspace-global/models/text_encoders      # модели на global volume
-ls -d /workspace/runpod-slim 2>/dev/null       # НЕ должно существовать
+ls -d /workspace/runpod-slim/ComfyUI 2>/dev/null  # НЕ должно существовать (это делал бы /start.sh)
 tr '\0' ' ' </proc/1/cmdline; echo             # должен быть python main.py, а не /start.sh
 ```
+
+`/workspace/runpod-slim` при этом существует — там база FileBrowser, это нормально.
 
 Стоимость: storage бесплатный, но **запросы к global volume платные** (Class B, чтения,
 $0.0005 за 1000). Модель 21.5 ГБ при каждой генерации перечитывается (с кэшем в RAM),
 поэтому при активной работе смотри биллинг.
 
-### Если нужен network volume (не советую без причины)
+### Если нужна персистентность /workspace
 
-- **Create Network Volume** → датацентр — тот же, где будешь брать GPU; уменьшить потом
-  нельзя, только увеличить.
-- Монтируется в `/workspace`; `MODEL_ROOT=/workspace/models`.
+- **Create Network Volume** 20–30 ГБ в датацентре, где будешь брать GPU; mount path
+  `/workspace`. Уменьшить потом нельзя, только увеличить.
+- global volume остаётся на `/workspace-global` (модели), network — state/LoRA/outputs.
+  Такая комбинация API разрешает; volume disk + global — нет.
 - Полноценный POSIX и быстрые записи, $0.07/ГБ/мес независимо от того, запущен под или нет.
-- **Минус, из-за которого мы его не используем:** GPU можно арендовать только в этом
-  датацентре. Именно это превращается в «гоняться за картами».
+  Outputs и LoRA переживают Stop и Terminate.
+- **Минус:** GPU можно арендовать только в этом датацентре. Именно это превращается в
+  «гоняться за картами».
 
 `df` на global volume может не отдавать свободное место — скрипт это переживает и
 пишет предупреждение вместо падения.
@@ -105,7 +108,7 @@ $0.0005 за 1000). Модель 21.5 ГБ при каждой генераци�
 | Template Name | `LTX-2.5 heretic` |
 | Container Image | `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8` |
 | Container Disk | `40 GB` |
-| Volume | **global volume** → mount path `/workspace-global`<br>+ **volume disk** 20 ГБ → `/workspace` |
+| Volume | **global volume** → mount path `/workspace-global`; `/workspace` — container disk<br>(volume disk с global API не разрешает) |
 | Expose HTTP Ports | `8188` (ComfyUI), `8080` (FileBrowser) |
 | Expose TCP Ports | `22` — только если нужен SSH (см. ниже) |
 
@@ -202,8 +205,9 @@ Jupyter: тогда `CMD` останется аргументом `/start.sh`, �
 Если репозиторий приватный — `git clone` попросит креды и упадёт. Варианты: сделать репозиторий
 публичным (секретов в нём нет) или использовать `https://<token>@github.com/...` в URL.
 
-Обновить код на поде: пересоздать под (шаблон клонирует заново при старте). Volume при этом
-остаётся, повторного скачивания моделей не будет.
+Обновить код на поде: пересоздать под (шаблон клонирует заново при старте). Global volume
+с моделями остаётся, повторного скачивания не будет; `/workspace` начнётся с чистого
+container disk.
 
 ## 6. После старта
 
@@ -227,9 +231,10 @@ Jupyter: тогда `CMD` останется аргументом `/start.sh`, �
    добавить `LoraLoaderModelOnly` → MODEL от `UNETLoader` на её вход, её MODEL — на
    гайдеры.
 
-Локальная папка `/workspace/loras` идёт первой, поэтому перекрывает одноимённый файл
-из `/workspace-global/models/loras`. Вторая папка переживает Terminate — туда можно
-копировать удачные LoRA: `cp /workspace/loras/x.safetensors /workspace-global/models/loras/`.
+Папка `/workspace/loras` — container disk: после Stop она пустая, LoRA надо залить
+заново. Если нужна библиотека между Stop — network volume на `/workspace` (тогда под
+привязан к ДЦ тома). Глобальная `/workspace-global/models/loras` для hot-reload не
+годится: object storage отдаёт листинг с задержкой.
 
 Ограничение: LoRA обучена под конкретную базу. Файл с `ss_ltx_version: 2.3` /
 `ltx-2.3-22b-dev` на LTX-2.5 distilled может дать слабый эффект; трансформер здесь
@@ -238,8 +243,9 @@ int8-convrot, и применение LoRA к квантованным веса�
 
 ## 7. Остановка
 
-**Stop pod** — платишь только за volume. Модели и outputs остаются. `Terminate` удаляет
-контейнер, но не volume.
+**Stop pod** — модели на global volume остаются, `/workspace` (container disk, outputs и
+LoRA) стирается: результаты скачать заранее. `Terminate` удаляет и под, и container disk;
+global volume и network volume остаются.
 
 ## 8. Если нужен свой шаблон в консоли RunPod
 
