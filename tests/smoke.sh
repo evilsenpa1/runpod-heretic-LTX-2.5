@@ -37,6 +37,9 @@ PY
 # --- подставной python: отвечает на проверку CUDA, иначе печатает argv ---
 cat >"${COMFY}/.venv-cu128/bin/python" <<'SH'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "-c" ]]; then
+    exit 0
+fi
 if [[ "${1:-}" == "-" ]]; then
     echo "torch 2.10.0, cuda 12.8, device Fake L40S"
     exit 0

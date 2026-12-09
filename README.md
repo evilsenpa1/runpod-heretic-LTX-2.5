@@ -27,7 +27,7 @@
 4. Container Start Command — **JSON-форма**, не голая строка (пояснение в [docs/runpod.md](docs/runpod.md)):
 
    ```json
-   {"entrypoint":["/bin/bash","-c"],"cmd":["git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh"]}
+   {"entrypoint":["/bin/bash","-c"],"cmd":["rm -rf /opt/ltx25 && git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh"]}
    ```
 
    Для приватного репозитория clone упадёт — либо сделай репозиторий публичным, либо

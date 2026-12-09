@@ -149,8 +149,12 @@ Ports — `setup.sh` сам создаст `authorized_keys` и запустит
 JSON, который задаёт entrypoint явно:
 
 ```json
-{"entrypoint":["/bin/bash","-c"],"cmd":["git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh"]}
+{"entrypoint":["/bin/bash","-c"],"cmd":["rm -rf /opt/ltx25 && git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh"]}
 ```
+
+`rm -rf` перед клоном обязателен: если скрипт упадёт с `FATAL`, контейнер завершится,
+Runpod перезапустит его с той же командой, и без очистки `git clone` будет падать на
+«destination path already exists» — вместо понятной ошибки получится цикл перезапусков.
 
 Что делает: клонирует репозиторий в `/opt/ltx25` (container disk, не volume) и запускает
 `setup.sh`, который заканчивается `exec` в ComfyUI. `exec` важен: ComfyUI становится

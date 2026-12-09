@@ -39,18 +39,32 @@ find_comfyui() {
 
 find_python() {
     local c="$1" p
-    for p in "${c}/.venv-cu128/bin/python" "${c}/.venv/bin/python" "${c}/venv/bin/python"; do
-        if [[ -x "$p" ]]; then
+    # Порядок: сначала venv образа (в разных версиях он в разных местах), потом
+    # системный python. Кандидат принимается только если в нём есть torch и
+    # safetensors — иначе ComfyUI упадёт на импорте уже после загрузки 42 ГБ.
+    local -a candidates=(
+        "${c}/.venv-cu128/bin/python"
+        "${c}/.venv/bin/python"
+        "${c}/venv/bin/python"
+        "/workspace/runpod-slim/.venv-cu128/bin/python"
+        "/opt/venv/bin/python"
+        "python3"
+    )
+
+    for p in "${candidates[@]}"; do
+        if [[ "$p" == "python3" ]]; then
+            have python3 || continue
+        else
+            [[ -x "$p" ]] || continue
+        fi
+        if "$p" -c 'import torch, safetensors' >/dev/null 2>&1; then
             printf '%s' "$p"
             return 0
         fi
+        warn "кандидат ${p} не подошёл: нет torch и/или safetensors"
     done
-    if have python3; then
-        warn "venv ComfyUI не найден, беру системный python3 — torch может оказаться не тем"
-        printf '%s' "python3"
-        return 0
-    fi
-    die "не нашёл python для ComfyUI"
+
+    die "не нашёл python с torch и safetensors. Образ не тот? Ожидался comfyuiv0.35.0 (runpod/comfyui)."
 }
 
 check_cuda() {
