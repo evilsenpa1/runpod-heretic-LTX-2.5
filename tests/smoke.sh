@@ -131,6 +131,28 @@ else
     bad "повторный старт переписал воркфлоу"
 fi
 
+# promote_file: перенос на место должен работать и там, где нет atomic rename
+# (global volume — объектное хранилище)
+probe="${tmp}/promote"
+mkdir -p "$probe"
+for mode in rename copy; do
+    printf 'payload' >"${probe}/f.${mode}.part"
+    if (
+        set -Eeuo pipefail
+        source lib/common.sh
+        source lib/download.sh
+        MOVE_MODE="$mode"
+        promote_file "${probe}/f.${mode}.part" "${probe}/f.${mode}.bin" 2>/dev/null
+        [[ -f "${probe}/f.${mode}.bin" ]] || exit 1
+        [[ ! -f "${probe}/f.${mode}.part" ]] || exit 1
+        grep -q payload "${probe}/f.${mode}.bin"
+    ); then
+        ok "promote_file в режиме ${mode}"
+    else
+        bad "promote_file в режиме ${mode}"
+    fi
+done
+
 if ((fail > 0)); then
     printf '\nпровалено проверок: %d\n' "$fail"
     exit 1

@@ -10,15 +10,19 @@
 ## Требования
 
 - GPU **48 ГБ** (L40S / RTX A6000 / RTX PRO 6000). Меньше 24 ГБ не поедет: только int8-трансформер весит 21.5 ГБ.
-- Network volume **≥ 80 ГБ** на `/workspace` (модели 42.7 ГБ + выходы). Volume привязан к датацентру — создавай его в том же регионе, где будешь брать GPU.
+- Хранилище на 42.7 ГБ моделей: **global volume** (первые 100 ГБ бесплатны, не привязан к датацентру)
+  либо **network volume** 80+ ГБ ($0.07/ГБ/мес, но GPU только в его датацентре).
+- Локальный **volume disk** ~20 ГБ на `/workspace` — под outputs, input, temp и воркфлоу:
+  global volume для этого не годится (нет atomic rename и прав, ComfyUI пишет туда мелко и часто).
 - **HF read-токен** и принятая лицензия на [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (кнопка *Agree and Access*): трансформер и VAE отдаются только авторизованным.
 - Образ ComfyUI с версией **≥ 0.35.0** (`LTXVDualCFGGuider`); проверено на серии
   `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`.
 
 ## Деплой
 
-1. Создать network volume 100 ГБ в нужном датацентре, монтировать в `/workspace`.
-2. Взять образ `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`, container disk 10 ГБ, GPU 48 ГБ, порт **8188**.
+1. Хранилище: global volume на `/workspace-global` (модели) + volume disk 20 ГБ на `/workspace`;
+   либо network volume 100 ГБ на `/workspace`. Детали и цены — в [docs/runpod.md](docs/runpod.md).
+2. Взять образ `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`, container disk **40 ГБ**, GPU 48 ГБ, порт **8188**.
 3. Environment: `HF_TOKEN` (secret), `ENCODER=int8`, `PROMPT_ENHANCER=1`, `RESERVE_VRAM=1.5`.
 4. Container Start Command:
 
@@ -74,18 +78,25 @@ HF API (`/api/models/<repo>?blobs=true`), а не «примерно столь�
 | `ENCODER` | `int8` | `int8` (13.2 ГБ) или `bf16` (26.3 ГБ) |
 | `PROMPT_ENHANCER` | `1` | качать ли `gemma4_e2b` (5.2 ГБ) для prompt enhancer |
 | `RESERVE_VRAM` | `1.5` | ГБ, оставляемые свободными в VRAM |
-| `MODEL_ROOT` | `/workspace/models` | куда класть веса |
-| `STATE_ROOT` | `/workspace/comfy` | outputs/inputs/temp/воркфлоу |
+| `MODEL_ROOT` | `/workspace/models` | куда класть веса (на global volume: `/workspace-global/models`) |
+| `STATE_ROOT` | `/workspace/comfy` | outputs/inputs/temp/воркфлоу (нужна обычная ФС) |
+| `MOVE_MODE` | `auto` | `auto`/`rename`/`copy`: как переносить скачанный файл на место |
 | `PORT` | `8188` | порт ComfyUI |
 | `COMFYUI` | автопоиск | путь к ComfyUI, если раскладка образа другая |
 
 ## Решения, которые стоит знать
 
+- **Global volume — только под модели.** Он не привязан к датацентру и первые 100 ГБ
+  бесплатны, но это объектное хранилище: нет атомарного rename, прав на файлы,
+  блокировок. Модели — чтение больших файлов, ровно их сценарий. `outputs/temp/user`
+  должны лежать на обычном диске: ComfyUI пишет туда мелко и часто.
 - **ComfyUI не копируется на volume.** Код и venv остаются в образе, модели и
   пользовательские данные — на volume через `--extra-model-paths-config`,
   `--output-directory`, `--user-directory`. Версия ComfyUI не дрейфует, бут быстрый,
-  и не приходится тащить 3 ГБ и ломать абсолютные пути venv.
-- **Никогда не `wget -c -O` поверх готового файла** — только `.part`, проверка и атомарный `mv`.
+  и не приходится тащить 3 ГБ и ломать абсолютные пути venv. Заодно поэтому
+  предупреждение Runpod «Unsupported volume type» (оно про шаблоны, которые ставят
+  Python-окружение в `/workspace`) к нам не относится.
+- **Никогда не `wget -c -O` поверх готового файла** — только `.part`, проверка и перенос.
 - **Проверка не «файл существует», а размер + sha256.** Недокачанный safetensors ComfyUI
   видит, но падает при загрузке; HTML-страница ошибки с расширением `.safetensors` выглядит
   как модель до момента загрузки.

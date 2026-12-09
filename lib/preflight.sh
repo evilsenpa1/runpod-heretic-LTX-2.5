@@ -114,12 +114,45 @@ check_gpu() {
 check_disk() {
     local need="$1" avail_kb need_kb
     ((need > 0)) || return 0
-    avail_kb="$(df -Pk "$MODEL_ROOT" | awk 'NR==2 {print $4}')"
+    avail_kb="$(df -Pk "$MODEL_ROOT" 2>/dev/null | awk 'NR==2 {print $4}')"
+    # df на объектном хранилище (global volume) может не знать про квоту и
+    # вернуть 0 или мусор. Тогда честнее пропустить проверку, чем падать зря.
+    if [[ ! "${avail_kb:-}" =~ ^[0-9]+$ ]] || ((avail_kb == 0)); then
+        warn "df не сообщил свободное место для ${MODEL_ROOT} (объектное хранилище?) — проверку места пропускаю"
+        return 0
+    fi
     need_kb=$((need / 1024 + 2097152)) # +2 ГиБ на .part-файлы и мелочи
     if ((avail_kb < need_kb)); then
         die "на ${MODEL_ROOT} не хватает места: нужно $(human_size $((need_kb * 1024))), свободно $(human_size $((avail_kb * 1024)))"
     fi
     log "место: нужно $(human_size "$need"), свободно $(human_size $((avail_kb * 1024)))"
+}
+
+# Global volume — объектное хранилище: rename там не поддерживается. Проверяем
+# один раз на старте и выбираем способ переноса, чтобы не узнать это на 21 ГБ.
+probe_move_mode() {
+    local f="${MODEL_ROOT}/.move-probe.$$" t="${MODEL_ROOT}/.move-probe.$$.2"
+
+    case "${MOVE_MODE:-auto}" in
+        rename | copy)
+            log "перенос файлов: ${MOVE_MODE} (задано вручную)"
+            return 0
+            ;;
+        auto) ;;
+        *) die "MOVE_MODE должен быть auto, rename или copy, получено '${MOVE_MODE}'" ;;
+    esac
+
+    : >"$f" 2>/dev/null || die "нет доступа на запись в ${MODEL_ROOT}"
+
+    if mv -f -- "$f" "$t" 2>/dev/null; then
+        rm -f -- "$t"
+        MOVE_MODE=rename
+        log "rename на ${MODEL_ROOT}: работает, перенос мгновенный"
+    else
+        rm -f -- "$f" "$t"
+        MOVE_MODE=copy
+        warn "rename на ${MODEL_ROOT} не работает (объектное хранилище, например global volume) — каждый файл будет копироваться после проверки, загрузка станет дольше один раз"
+    fi
 }
 
 ensure_layout() {

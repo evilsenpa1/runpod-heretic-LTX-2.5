@@ -54,6 +54,24 @@ verified_ok() {
 
 sha256_of() { sha256sum "$1" | awk '{print $1}'; }
 
+# Перенос .part на целевое имя. На локальном диске и network volume это rename —
+# мгновенно. На объектном хранилище (global volume) rename не поддерживается,
+# поэтому копируем и удаляем источник. Атомарность нам не нужна: ComfyUI
+# стартует только после проверки и переноса, читателей в этот момент нет.
+promote_file() {
+    local src="$1" dst="$2"
+    if [[ "${MOVE_MODE:-rename}" == "rename" ]] && mv -f -- "$src" "$dst" 2>/dev/null; then
+        return 0
+    fi
+    log "rename недоступен, копирую $(basename "$src") ($(human_size "$(file_size "$src")")) — это дольше"
+    if ! cp -f -- "$src" "$dst"; then
+        rm -f -- "$dst"
+        return 1
+    fi
+    sync
+    rm -f -- "$src"
+}
+
 download_one() {
     local repo="$1" src="$2" dest="$3" bytes="$4" sha="$5"
     local url="${HF_RESOLVE}/${repo}/resolve/main/${src}"
@@ -66,16 +84,15 @@ download_one() {
 
     mkdir -p "$(dirname "$dest")"
 
-    # Прошлый запуск мог успеть скачать файл, но не дойти до mv. Тогда сеть не нужна.
+    # Прошлый запуск мог успеть скачать файл, но не дойти до переноса. Тогда сеть не нужна.
     if [[ -f "$part" && "$(file_size "$part")" == "$bytes" ]]; then
         log "частичный $(basename "$part") уже нужного размера, проверяю хэш"
-        if [[ "$(sha256_of "$part")" == "$sha" ]]; then
-            mv -f "$part" "$dest"
+        if [[ "$(sha256_of "$part")" == "$sha" ]] && promote_file "$part" "$dest"; then
             printf '%s\n' "$sha" >"${dest}.verified"
             log "проверено: $(basename "$dest")"
             return 0
         fi
-        warn "хэш не сошёлся, качаю заново"
+        warn "проверка или перенос не удались, качаю заново"
         rm -f "$part"
     fi
 
@@ -122,8 +139,11 @@ download_one() {
             continue
         fi
 
-        mv -f "$part" "$dest"
-        printf '%s\n' "$sha" > "${dest}.verified"
+        if ! promote_file "$part" "$dest"; then
+            warn "не удалось перенести $(basename "$part") на место"
+            continue
+        fi
+        printf '%s\n' "$sha" >"${dest}.verified"
         log "проверено: $(basename "$dest")"
         return 0
     done

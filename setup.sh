@@ -20,8 +20,9 @@ PROMPT_ENHANCER="${PROMPT_ENHANCER:-1}"
 RESERVE_VRAM="${RESERVE_VRAM:-1.5}"
 PORT="${PORT:-8188}"
 HF_TOKEN="${HF_TOKEN:-}"
+MOVE_MODE="${MOVE_MODE:-auto}"
 
-export MODEL_ROOT STATE_ROOT HF_TOKEN
+export MODEL_ROOT STATE_ROOT HF_TOKEN MOVE_MODE
 
 case "$ENCODER" in
     int8 | bf16) ;;
@@ -49,6 +50,7 @@ check_cuda "$PY"
 check_gpu
 
 ensure_layout
+probe_move_mode
 
 missing="$(manifest_missing_bytes "${HERE}/lib/manifest.tsv")"
 if ((missing > 0)) && [[ -z "$HF_TOKEN" ]]; then
