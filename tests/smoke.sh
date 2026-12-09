@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Дымовой прогон setup.sh без GPU и сети: подставные ComfyUI, python, nvidia-smi
+# и разреженные файлы моделей точного размера с маркерами sha256.
+# Проверяет разбор env, предполётные проверки, конфиг путей, рендер воркфлоу и
+# аргументы запуска ComfyUI. Скачивание не выполняется (все файлы «уже есть»).
+set -Eeuo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+ROOT="$PWD"
+fail=0
+ok() { printf 'ok    %s\n' "$*"; }
+bad() {
+    printf 'FAIL  %s\n' "$*"
+    fail=$((fail + 1))
+}
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+BIN="${tmp}/bin"
+COMFY="${tmp}/comfyui"
+MODELS="${tmp}/models"
+STATE="${tmp}/state"
+mkdir -p "$BIN" "${COMFY}/comfy" "${COMFY}/comfy_extras" "${COMFY}/.venv-cu128/bin" "$MODELS" "$STATE"
+
+# --- подставной ComfyUI ---
+cat >"${COMFY}/main.py" <<'PY'
+import sys
+print("COMfyUI-ARGS: " + " ".join(sys.argv[1:]))
+PY
+: >"${COMFY}/comfy/cli_args.py"
+cat >"${COMFY}/comfy_extras/nodes_lt.py" <<'PY'
+class LTXVDualCFGGuider:
+    pass
+PY
+
+# --- подставной python: отвечает на проверку CUDA, иначе печатает argv ---
+cat >"${COMFY}/.venv-cu128/bin/python" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-" ]]; then
+    echo "torch 2.10.0, cuda 12.8, device Fake L40S"
+    exit 0
+fi
+exec python3 "$@"
+SH
+chmod +x "${COMFY}/.venv-cu128/bin/python"
+
+# --- подставной nvidia-smi: 48 ГБ ---
+cat >"${BIN}/nvidia-smi" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+    *memory.total*) echo "49140" ;;
+    *name*) echo "NVIDIA L40S" ;;
+esac
+SH
+chmod +x "${BIN}/nvidia-smi"
+
+# --- «уже скачанные» модели: разреженные файлы точного размера + маркер sha ---
+awk -F'|' '
+    /^[[:space:]]*#/ { next }
+    NF != 6 { next }
+    $1 == "always" || $1 == "int8" || $1 == "enhancer" { print $4 "|" $5 "|" $6 }
+' lib/manifest.tsv |
+    while IFS='|' read -r dest bytes sha; do
+        mkdir -p "${MODELS}/$(dirname "$dest")"
+        truncate -s "$bytes" "${MODELS}/${dest}"
+        printf '%s\n' "$sha" >"${MODELS}/${dest}.verified"
+    done
+
+# --- прогон ---
+log="${tmp}/setup.log"
+set +e
+PATH="${BIN}:$PATH" \
+    HF_TOKEN="" \
+    ENCODER=int8 \
+    PROMPT_ENHANCER=1 \
+    MODEL_ROOT="$MODELS" \
+    STATE_ROOT="$STATE" \
+    COMFYUI="$COMFY" \
+    bash setup.sh >"$log" 2>&1
+rc=$?
+set -e
+
+if ((rc != 0)); then
+    bad "setup.sh завершился с кодом $rc"
+    sed 's/^/      /' "$log"
+    exit 1
+fi
+ok "setup.sh отработал с кодом 0"
+
+if grep -q "COMfyUI-ARGS:" "$log"; then
+    ok "ComfyUI запущен"
+else
+    bad "ComfyUI не запускался"
+    sed 's/^/      /' "$log"
+fi
+
+if grep -q "качаю" "$log"; then
+    bad "полез качать при готовых файлах"
+else
+    ok "готовые файлы не перекачивались"
+fi
+
+for arg in --extra-model-paths-config --output-directory --user-directory --reserve-vram; do
+    if grep -q -- "$arg" "$log"; then ok "аргумент $arg"; else bad "нет аргумента $arg"; fi
+done
+
+if [[ -f "${STATE}/extra_model_paths.yaml" ]] && grep -q "base_path: ${MODELS}" "${STATE}/extra_model_paths.yaml"; then
+    ok "extra_model_paths.yaml указывает на ${MODELS}"
+else
+    bad "extra_model_paths.yaml не создан или указывает не туда"
+fi
+
+for wf in t2v i2v flf2v; do
+    f="${STATE}/user/default/workflows/${wf}.json"
+    if [[ -f "$f" ]] && grep -q "gemma4-12b-uncensored-heretic-dnn-int8convrot" "$f" && ! grep -q "{{TEXT_ENCODER" "$f"; then
+        ok "воркфлоу ${wf}.json отрендерен под int8"
+    else
+        bad "воркфлоу ${wf}.json не отрендерен"
+    fi
+done
+
+# повторный прогон должен быть идемпотентным и не трогать воркфлоу
+before="$(sha256sum "${STATE}/user/default/workflows/t2v.json" | awk '{print $1}')"
+PATH="${BIN}:$PATH" HF_TOKEN="" ENCODER=int8 MODEL_ROOT="$MODELS" STATE_ROOT="$STATE" \
+    COMFYUI="$COMFY" bash setup.sh >"${tmp}/setup2.log" 2>&1
+after="$(sha256sum "${STATE}/user/default/workflows/t2v.json" | awk '{print $1}')"
+if [[ "$before" == "$after" ]] && grep -q "уже есть на volume" "${tmp}/setup2.log"; then
+    ok "повторный старт идемпотентен"
+else
+    bad "повторный старт переписал воркфлоу"
+fi
+
+if ((fail > 0)); then
+    printf '\nпровалено проверок: %d\n' "$fail"
+    exit 1
+fi
+printf '\nдымовой прогон прошёл\n'

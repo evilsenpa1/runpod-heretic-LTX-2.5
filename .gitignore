@@ -1,0 +1,15 @@
+# Секреты и локальные артефакты — никогда в git.
+.env
+.env.local
+
+# Веса моделей, если кто-то запускает setup.sh локально
+models/
+*.safetensors
+*.part
+*.verified
+*.gguf
+
+# Мусор
+__pycache__/
+*.pyc
+.DS_Store

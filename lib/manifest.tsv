@@ -1,0 +1,15 @@
+# Единственный источник правды о моделях. Формат (разделитель — |):
+#   профиль | репозиторий HF | путь в репозитории (URL-encoded!) | куда положить (от MODEL_ROOT) | байт | sha256
+#
+# Профили: always (нужен всегда), int8 / bf16 (выбирается ENCODER), enhancer (PROMPT_ENHANCER=1).
+# Путь в репозитории — уже закодированный для URL: пробелы как %20, иначе curl получит битый URL.
+# Размер и sha256 сверяются после загрузки; неверный файл удаляется и качается заново.
+#
+# Обновлять: значения берутся из HF API (blobs=true), а не из «примерно столько гигабайт».
+always|Lightricks/LTX-2.5|diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors|diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors|21504034224|c4279eeff115cbeaca494bd2183e7d768c38fe85a184dc6afbb7159157c44334
+always|Lightricks/LTX-2.5|vae/ltx-2.5-video-vae-bf16.safetensors|vae/ltx-2.5-video-vae-bf16.safetensors|1472223346|847e14ca7f3355debca0cea4eaa24ac0fbcdf0061da054ac89ca638a869ddba3
+always|Lightricks/LTX-2.5|vae/ltx-2.5-audio-vae-bf16.safetensors|vae/ltx-2.5-audio-vae-bf16.safetensors|364866540|c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5
+always|Lightricks/LTX-2.5|latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors|latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors|995778752|eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8
+int8|DeepNeuralNerd/Gemma-4-12B-it-uncensored-heretic-DeepNeuralNerd-LTX_2.5_ComfyUI|Gemma-4-12B-it-uncensored-heretic%20-%20DeepNeuralNerd%20-LTX%202.5-ComfyUI-int8convrot.safetensors|text_encoders/gemma4-12b-uncensored-heretic-dnn-int8convrot.safetensors|13167724346|5da6d41ccfba4a706cc3a422521cdfcf9f6907772e631777ea0348be1932a2e7
+bf16|DeepNeuralNerd/Gemma-4-12B-it-uncensored-heretic-DeepNeuralNerd-LTX_2.5_ComfyUI|Gemma-4-12B-it-uncensored-heretic%20-%20DeepNeuralNerd%20-LTX%202.5-ComfyUI-bf16.safetensors|text_encoders/gemma4-12b-uncensored-heretic-dnn-bf16.safetensors|26263858647|70686fb9c6936b2a5861c81133a484310e8d412276a1a6dd483d7a0bc11d341b
+enhancer|Comfy-Org/gemma-4|text_encoders/gemma4_e2b_it_int8_convrot.safetensors|text_encoders/gemma4_e2b_it_int8_convrot.safetensors|5199997904|efeca0fcad2f863e5ed0a75e3af952b72bc963604c1dda6d20aee87a32b17566

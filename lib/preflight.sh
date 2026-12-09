@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Предполётные проверки окружения: ComfyUI, python, CUDA, LTX-ноды, GPU, место.
+# Ничего не качает и не меняет — только проверяет и падает с понятным текстом.
+# shellcheck shell=bash
+
+find_comfyui() {
+    if [[ -n "${COMFYUI:-}" ]]; then
+        [[ -f "${COMFYUI}/main.py" ]] || die "COMFYUI=${COMFYUI}, но там нет main.py"
+        printf '%s' "$COMFYUI"
+        return 0
+    fi
+
+    local c
+    for c in \
+        /opt/comfyui-baked \
+        /workspace/runpod-slim/ComfyUI \
+        /workspace/ComfyUI \
+        /opt/ComfyUI \
+        /opt/comfyui \
+        /ComfyUI; do
+        if [[ -f "${c}/main.py" ]]; then
+            printf '%s' "$c"
+            return 0
+        fi
+    done
+
+    # Последняя попытка: ищем каталог, где рядом с main.py лежит comfy/cli_args.py.
+    local found
+    found="$(find /opt /workspace -maxdepth 4 -type f -name main.py 2>/dev/null \
+        | while read -r m; do d="$(dirname "$m")"; [[ -f "${d}/comfy/cli_args.py" ]] && { printf '%s' "$d"; break; }; done)"
+    if [[ -n "$found" ]]; then
+        warn "ComfyUI найден поиском: $found (передай COMFYUI=... чтобы зафиксировать)"
+        printf '%s' "$found"
+        return 0
+    fi
+
+    die "не нашёл ComfyUI (main.py). Образ не тот? Задай COMFYUI=/путь/к/ComfyUI."
+}
+
+find_python() {
+    local c="$1" p
+    for p in "${c}/.venv-cu128/bin/python" "${c}/.venv/bin/python" "${c}/venv/bin/python"; do
+        if [[ -x "$p" ]]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    if have python3; then
+        warn "venv ComfyUI не найден, беру системный python3 — torch может оказаться не тем"
+        printf '%s' "python3"
+        return 0
+    fi
+    die "не нашёл python для ComfyUI"
+}
+
+check_cuda() {
+    local py="$1" out
+    if out="$("$py" - <<'PY'
+import sys
+
+try:
+    import torch
+except Exception as exc:  # noqa: BLE001 - сообщение нужнее трассы
+    print(f"torch не импортируется: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"torch {torch.__version__}, cuda {torch.version.cuda}, "
+    f"device {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'нет'}"
+)
+sys.exit(0 if torch.cuda.is_available() else 1)
+PY
+    )"; then
+        log "$out"
+    else
+        die "${out:-torch не видит CUDA: образ сломан или GPU не проброшен}"
+    fi
+}
+
+# LTX-2.5 воркфлоу требуют узел LTXVDualCFGGuider, он появился в ComfyUI 0.35.0.
+# Проверяем не версию из файла (в образе он генерируется сборкой и может быть
+# пустым), а наличие класса в исходниках — это ровно то, что важно.
+check_ltx_nodes() {
+    local c="$1"
+    local f="${c}/comfy_extras/nodes_lt.py"
+    [[ -f "$f" ]] || die "нет ${f}: это не та сборка ComfyUI"
+    if ! grep -q "LTXVDualCFGGuider" "$f"; then
+        die "ComfyUI старше 0.35.0 (в nodes_lt.py нет LTXVDualCFGGuider) — воркфлоу LTX-2.5 не откроются. Нужен образ с comfyuiv0.35.0 или новее."
+    fi
+    log "ноды LTX-2.5 на месте"
+}
+
+check_gpu() {
+    if ! have nvidia-smi; then
+        warn "nvidia-smi не найден, проверку VRAM пропускаю"
+        return 0
+    fi
+    local mb
+    mb="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ')"
+    if [[ -z "$mb" ]]; then
+        warn "nvidia-smi не отдал объём VRAM"
+        return 0
+    fi
+    log "GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1), $(human_size $((mb * 1024 * 1024))) VRAM"
+
+    if ((mb < 24000)); then
+        die "меньше 24 ГБ VRAM: int8-трансформер (21.5 ГБ) с энкодером сюда не влезет. Нужен 48 ГБ (или GGUF-путь, который этот репозиторий не собирает)."
+    fi
+    if ((mb < 44000)); then
+        warn "меньше 44 ГБ VRAM: поедет с офлоадом, медленно и с риском OOM на длинных клипах"
+    fi
+}
+
+check_disk() {
+    local need="$1" avail_kb need_kb
+    ((need > 0)) || return 0
+    avail_kb="$(df -Pk "$MODEL_ROOT" | awk 'NR==2 {print $4}')"
+    need_kb=$((need / 1024 + 2097152)) # +2 ГиБ на .part-файлы и мелочи
+    if ((avail_kb < need_kb)); then
+        die "на ${MODEL_ROOT} не хватает места: нужно $(human_size $((need_kb * 1024))), свободно $(human_size $((avail_kb * 1024)))"
+    fi
+    log "место: нужно $(human_size "$need"), свободно $(human_size $((avail_kb * 1024)))"
+}
+
+ensure_layout() {
+    mkdir -p \
+        "${MODEL_ROOT}"/{checkpoints,diffusion_models,text_encoders,vae,loras,latent_upscale_models,model_patches,upscale_models,audio_encoders} \
+        "${STATE_ROOT}"/{output,input,temp,user/default/workflows}
+}
+
+# Модели лежат на volume, код ComfyUI остаётся в образе — версия не дрейфует,
+# бут занимает секунды. is_default: true ставит наш путь первым в поиске.
+write_extra_paths() {
+    local f="${STATE_ROOT}/extra_model_paths.yaml"
+    cat >"$f" <<YAML
+# Сгенерировано setup.sh. Не редактировать: перезапишется при старте.
+ltx25:
+  base_path: ${MODEL_ROOT}
+  is_default: true
+  checkpoints: checkpoints
+  diffusion_models: diffusion_models
+  text_encoders: text_encoders
+  vae: vae
+  loras: loras
+  latent_upscale_models: latent_upscale_models
+  model_patches: model_patches
+  upscale_models: upscale_models
+  audio_encoders: audio_encoders
+  clip_vision: clip_vision
+  embeddings: embeddings
+  controlnet: controlnet
+YAML
+    log "конфиг путей: $f"
+}
+
+# В образе могут лежать свои модели с теми же именами: тогда в списках ComfyUI
+# будет два одинаковых пункта. Не ломает, но путает — предупреждаем.
+warn_baked_duplicates() {
+    local comfy="$1" profile repo src dest bytes sha
+    while IFS='|' read -r profile repo src dest bytes sha; do
+        [[ -z "${dest:-}" ]] && continue
+        if [[ -f "${comfy}/models/${dest}" ]]; then
+            warn "в образе уже есть models/${dest} — в списке будет два пункта с этим именем"
+        fi
+    done < <(manifest_select "${HERE}/lib/manifest.tsv")
+}
+
+# Адрес файла энкодера для текущего профиля — подставляется в метаданные
+# properties.models, чтобы кнопка "download missing model" вела на нужный файл,
+# а не на gated-репозиторий Lightricks с чужим именем (там был бы 404).
+encoder_url() {
+    local row repo src
+    row="$(awk -F'|' -v enc="${ENCODER:-int8}" '
+        /^[[:space:]]*#/ { next }
+        $1 == enc        { print $2 "|" $3; exit }
+    ' "${HERE}/lib/manifest.tsv")"
+    repo="${row%%|*}"
+    src="${row##*|}"
+    [[ -n "$repo" && -n "$src" ]] || die "в манифесте нет строки профиля '${ENCODER}'"
+    printf '%s/%s/resolve/main/%s' "${HF_RESOLVE:-https://huggingface.co}" "$repo" "$src"
+}
+
+# Воркфлоу хранятся в репозитории с плейсхолдерами {{TEXT_ENCODER}} /
+# {{TEXT_ENCODER_URL}}: так профиль int8/bf16 выбирается при старте, а не правкой
+# JSON руками. Копируем в user-directory на volume, существующие файлы не
+# перезаписываем — там могут быть правки пользователя.
+render_workflows() {
+    local dst="${STATE_ROOT}/user/default/workflows"
+    local enc enc_url f base out
+    enc="$(encoder_filename)"
+    enc_url="$(encoder_url)"
+    mkdir -p "$dst"
+
+    for f in "${HERE}"/workflows/*.json; do
+        [[ -f "$f" ]] || continue
+        base="$(basename "$f")"
+        out="${dst}/${base}"
+        if [[ -f "$out" ]]; then
+            log "воркфлоу ${base} уже есть на volume, не трогаю"
+            continue
+        fi
+        sed -e "s|{{TEXT_ENCODER_URL}}|${enc_url}|g" -e "s|{{TEXT_ENCODER}}|${enc}|g" "$f" >"${out}.tmp"
+        python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "${out}.tmp" \
+            || die "отрендеренный ${base} — невалидный JSON"
+        if grep -q '{{TEXT_ENCODER' "${out}.tmp"; then
+            rm -f "${out}.tmp"
+            die "в ${base} остался неразвёрнутый плейсхолдер {{TEXT_ENCODER...}}"
+        fi
+        mv "${out}.tmp" "$out"
+        log "воркфлоу ${base} -> ${out}"
+    done
+}
