@@ -36,6 +36,21 @@ volume disk туда не встанет.
 переключается на «скачать в `.part`, проверить sha256, скопировать, удалить» и пишет
 об этом в лог. Ручной `MOVE_MODE=copy` включает это принудительно.
 
+**Предупреждение «Unsupported volume type» на странице деплоя — ожидаемое.** Runpod
+показывает его по образу (`runpod/comfyui` в своём `/start.sh` ставит Python-окружение
+в `/workspace`), а не по нашей старт-команде: `entrypoint` переопределён, `/start.sh`
+не запускается. Деплой это предупреждение не блокирует. Единственное условие, при
+котором оно становится правдой: global volume смонтирован в `/workspace` — так делать
+нельзя, только `/workspace-global`.
+
+Проверка после старта (Web Terminal):
+
+```bash
+ls /workspace-global/models/text_encoders      # модели на global volume
+ls -d /workspace/runpod-slim 2>/dev/null       # НЕ должно существовать
+tr '\0' ' ' </proc/1/cmdline; echo             # должен быть python main.py, а не /start.sh
+```
+
 Стоимость: storage бесплатный, но **запросы к global volume платные** (Class B, чтения,
 $0.0005 за 1000). Модель 21.5 ГБ при каждой генерации перечитывается (с кэшем в RAM),
 поэтому при активной работе смотри биллинг: если запросы набегают, network volume за
@@ -79,7 +94,7 @@ $0.07/ГБ/мес окажется дешевле и быстрее.
 | Container Disk | `40 GB` |
 | Volume | **A:** global volume → `/workspace-global` + volume disk 20 ГБ → `/workspace`<br>**B:** network volume 100 ГБ → `/workspace` |
 | Expose HTTP Ports | `8188` |
-| Expose TCP Ports | — (SSH достаточно для отладки, если понадобится) |
+| Expose TCP Ports | `22` — только если нужен SSH (см. ниже) |
 
 Про образ: нужен ComfyUI **≥ 0.35.0**. Тег `1.4.0-rc.164-comfyuiv0.35.0-cuda12.8`,
 который встречается в чужих гайдах (и в шаблоне «LTX2.5 Consistent Avatar Lipsync»),
@@ -118,7 +133,13 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 `HF_TOKEN` добавь как **Secret**, а не обычной переменной: он попадает в env контейнера.
 
 Jupyter/FileBrowser-пароли не нужны: этот репозиторий не запускает `/start.sh` образа,
-только ComfyUI. Отлаживать — через SSH-терминал пода (`Connect → Connect via SSH`).
+только ComfyUI.
+
+**SSH.** Поскольку `/start.sh` не запускается, sshd сам не поднимется: без него нет ни
+SSH, ни Web Terminal, отладка — только по логам пода. Если шелл нужен, включи в шаблоне
+**SSH terminal access** (Runpod положит ключ в `PUBLIC_KEY`) и порт `22` в Expose TCP
+Ports — `setup.sh` сам создаст `authorized_keys` и запустит sshd. Без `PUBLIC_KEY` скрипт
+ничего не открывает.
 
 ## 5. Container Start Command
 

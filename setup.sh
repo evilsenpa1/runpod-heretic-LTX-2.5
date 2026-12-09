@@ -52,6 +52,7 @@ check_gpu
 ensure_layout
 check_model_mount
 probe_move_mode
+maybe_start_sshd
 
 missing="$(manifest_missing_bytes "${HERE}/lib/manifest.tsv")"
 if ((missing > 0)) && [[ -z "$HF_TOKEN" ]]; then

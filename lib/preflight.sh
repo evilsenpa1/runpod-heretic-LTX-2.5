@@ -161,6 +161,36 @@ ensure_layout() {
         "${STATE_ROOT}"/{output,input,temp,user/default/workflows}
 }
 
+# SSH. Мы не запускаем /start.sh образа, поэтому sshd сам не поднимется, а значит
+# не будет ни SSH, ни Web Terminal для отладки. Если в шаблоне включён
+# "SSH terminal access", Runpod кладёт публичный ключ в PUBLIC_KEY — поднимаем sshd
+# сами. Без PUBLIC_KEY ничего не делаем и ничего не открываем.
+maybe_start_sshd() {
+    [[ -n "${PUBLIC_KEY:-}" ]] || return 0
+
+    local sshd_bin=""
+    for sshd_bin in /usr/sbin/sshd /usr/bin/sshd; do
+        [[ -x "$sshd_bin" ]] && break
+        sshd_bin=""
+    done
+    if [[ -z "$sshd_bin" ]]; then
+        warn "SSH включён в шаблоне, но sshd в образе не найден"
+        return 0
+    fi
+
+    mkdir -p /root/.ssh /run/sshd
+    chmod 700 /root/.ssh
+    printf '%s\n' "$PUBLIC_KEY" >/root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    ssh-keygen -A >/dev/null 2>&1 || true
+
+    if "$sshd_bin" 2>/dev/null; then
+        log "sshd запущен (ключ из PUBLIC_KEY), порт 22"
+    else
+        warn "sshd не стартовал — отладка останется только по логам"
+    fi
+}
+
 # Частая ошибка: деплой без примонтированного volume — тогда модельный путь тихо
 # создаётся на контейнерном диске, туда уезжают 42 ГБ и всё это исчезает на Stop.
 check_model_mount() {
