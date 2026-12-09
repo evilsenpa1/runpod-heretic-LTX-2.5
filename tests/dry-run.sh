@@ -165,6 +165,39 @@ assert "{{" not in raw, "остались фигурные плейсхолде�
     fi
 done
 
+# 6b. LoRA-вариант: узел вставляется внутрь сабграфа, исходник не меняется
+if python3 -c 'compile(open("lib/lora_workflow.py", encoding="utf-8").read(), "lib/lora_workflow.py", "exec")'; then
+    ok "python: lib/lora_workflow.py"
+else
+    bad "python: lib/lora_workflow.py"
+fi
+
+for wf in workflows/*.json; do
+    src="${tmp}/$(basename "$wf")"
+    out="${tmp}/lora-$(basename "$wf")"
+    if python3 lib/lora_workflow.py "$src" "$out" "test-lora.safetensors" 2>/dev/null &&
+        python3 - "$out" <<'PY'
+import json
+import sys
+
+wf = json.load(open(sys.argv[1], encoding="utf-8"))
+sg = (wf.get("definitions") or {}).get("subgraphs")[0]
+lora = [n for n in sg["nodes"] if n["type"] == "LoraLoaderModelOnly"]
+assert len(lora) == 1, "нет LoraLoaderModelOnly"
+assert lora[0]["widgets_values"][0] == "test-lora.safetensors"
+unet = next(n for n in sg["nodes"] if n["type"] == "UNETLoader")
+unet_links = unet["outputs"][0]["links"]
+assert len(unet_links) == 1, "выход UNETLoader не перевешен на LoRA"
+by_id = {ln["id"]: ln for ln in sg["links"]}
+assert by_id[unet_links[0]]["target_id"] == lora[0]["id"]
+PY
+    then
+        ok "lora-вариант $(basename "$wf")"
+    else
+        bad "lora-вариант $(basename "$wf")"
+    fi
+done
+
 # 7. Секреты и .env
 if grep -rIn --exclude-dir=.git -E 'hf_[A-Za-z0-9]{20,}' . >/dev/null 2>&1; then
     bad "найдено похожее на HF-токен"

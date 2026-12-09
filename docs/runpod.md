@@ -14,6 +14,7 @@
 |---|---|---|
 | Модели | **global volume** → mount path `/workspace-global` | 42.7 ГБ (`ENCODER=int8`) |
 | outputs, input, temp, воркфлоу | **volume disk** (локальный) → `/workspace` | 10–20 ГБ |
+| LoRA для тестов | **volume disk** → `/workspace/loras` | по факту (856 МБ на файл) |
 | образ ComfyUI + зависимости | container disk | 40 ГБ |
 
 Env: `MODEL_ROOT=/workspace-global/models`, `STATE_ROOT=/workspace/comfy`.
@@ -105,7 +106,7 @@ $0.0005 за 1000). Модель 21.5 ГБ при каждой генераци�
 | Container Image | `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8` |
 | Container Disk | `40 GB` |
 | Volume | **global volume** → mount path `/workspace-global`<br>+ **volume disk** 20 ГБ → `/workspace` |
-| Expose HTTP Ports | `8188` |
+| Expose HTTP Ports | `8188` (ComfyUI), `8080` (FileBrowser) |
 | Expose TCP Ports | `22` — только если нужен SSH (см. ниже) |
 
 Про образ: нужен ComfyUI **≥ 0.35.0**. Тег `1.4.0-rc.164-comfyuiv0.35.0-cuda12.8`,
@@ -140,13 +141,20 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 | `PORT` | `8188` | нет |
 | `MODEL_ROOT` | авто (`/workspace-global/models`, затем `/workspace/models`) | нет |
 | `STATE_ROOT` | `/workspace/comfy` | нет |
+| `LORA_DIR` | `/workspace/loras` | нет |
+| `LORA_NAME` | — | нет (имя файла для готового `*-lora.json`) |
+| `FILEBROWSER` | `0` | нет (`1` — поднять FileBrowser на 8080) |
+| `FILEBROWSER_PASSWORD` | — | да при `FILEBROWSER=1`, 12+ символов, секретом |
 | `MOVE_MODE` | `auto` | нет (`auto`/`rename`/`copy`) |
 | `ALLOW_CONTAINER_DISK` | `0` | нет (`1` разрешает модели на контейнерном диске) |
 
 `HF_TOKEN` добавь как **Secret**, а не обычной переменной: он попадает в env контейнера.
 
-Jupyter/FileBrowser-пароли не нужны: этот репозиторий не запускает `/start.sh` образа,
-только ComfyUI.
+Jupyter-пароли не нужны: этот репозиторий не запускает `/start.sh` образа.
+FileBrowser — только при `FILEBROWSER=1`: он нужен, чтобы заливать LoRA и
+забирать outputs. Пароль `FILEBROWSER_PASSWORD` (12+ символов) обязателен,
+добавляй его секретом. Root у FileBrowser — `/workspace` (локальный диск), а не
+global volume: объектное хранилище не держит chmod/rename.
 
 **SSH.** Поскольку `/start.sh` не запускается, sshd сам не поднимется: без него нет ни
 SSH, ни Web Terminal, отладка — только по логам пода. Если шелл нужен, включи в шаблоне
@@ -206,6 +214,27 @@ Jupyter: тогда `CMD` останется аргументом `/start.sh`, �
 Первый бут: `качаю ...` по каждому файлу, затем `проверено: ...`. Порядок и объём — по
 манифесту, 42.7 ГБ. Прерывание безопасно: при следующем старте `.part` продолжается с
 места обрыва, а несовпавший по sha256 файл перекачивается.
+
+### LoRA
+
+1. `Connect → HTTP Service [8080]` → FileBrowser (логин `admin`, пароль из
+   `FILEBROWSER_PASSWORD`). Закинуть `.safetensors` в папку `loras/`.
+   Без FileBrowser — `scp` в `/workspace/loras/` при включённом SSH.
+2. F5 в ComfyUI. Новый файл появится в `LoraLoaderModelOnly` — без перезапуска пода.
+3. Если задан `LORA_NAME` (только имя файла), в сайдбаре есть копии `*-lora.json`:
+   `LoraLoaderModelOnly` уже стоит внутри сабграфа между `UNETLoader` и
+   `LTXVDualCFGGuider`. Для другого файла — один раз вручную: **Enter subgraph** →
+   добавить `LoraLoaderModelOnly` → MODEL от `UNETLoader` на её вход, её MODEL — на
+   гайдеры.
+
+Локальная папка `/workspace/loras` идёт первой, поэтому перекрывает одноимённый файл
+из `/workspace-global/models/loras`. Вторая папка переживает Terminate — туда можно
+копировать удачные LoRA: `cp /workspace/loras/x.safetensors /workspace-global/models/loras/`.
+
+Ограничение: LoRA обучена под конкретную базу. Файл с `ss_ltx_version: 2.3` /
+`ltx-2.3-22b-dev` на LTX-2.5 distilled может дать слабый эффект; трансформер здесь
+int8-convrot, и применение LoRA к квантованным весам зависит от ComfyUI. Начинать
+со strength 0.5–0.8 и короткого клипа.
 
 ## 7. Остановка
 

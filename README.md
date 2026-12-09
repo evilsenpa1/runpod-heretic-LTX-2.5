@@ -12,8 +12,8 @@
 - GPU **48 ГБ** (L40S / RTX A6000 / RTX PRO 6000). Меньше 24 ГБ не поедет: только int8-трансформер весит 21.5 ГБ.
 - Хранилище на 42.7 ГБ моделей: **global volume** (первые 100 ГБ бесплатны, не привязан к датацентру).
   Network volume **не нужен** — он привязывает под к одному ДЦ.
-- Локальный **volume disk** ~20 ГБ на `/workspace` — под outputs, input, temp и воркфлоу
-  (global volume для этого не годится: нет atomic rename и прав).
+- Локальный **volume disk** ~20 ГБ на `/workspace` — под outputs, input, temp, воркфлоу
+  и LoRA для тестов (global volume для этого не годится: нет atomic rename и прав).
 - **HF read-токен** и принятая лицензия на [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (кнопка *Agree and Access*): трансформер и VAE отдаются только авторизованным.
 - Образ ComfyUI с версией **≥ 0.35.0** (`LTXVDualCFGGuider`); проверено на серии
   `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`.
@@ -22,8 +22,11 @@
 
 1. Хранилище: global volume на `/workspace-global` (модели) + volume disk 20 ГБ на `/workspace`.
    Network volume не нужен. Детали и цены — в [docs/runpod.md](docs/runpod.md).
-2. Взять образ `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`, container disk **40 ГБ**, GPU 48 ГБ, порт **8188**.
-3. Environment: `HF_TOKEN` (secret), `ENCODER=int8`, `PROMPT_ENHANCER=1`, `RESERVE_VRAM=1.5`.
+2. Взять образ `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`, container disk **40 ГБ**, GPU 48 ГБ,
+   порты **8188** (ComfyUI) и **8080** (FileBrowser для заливки LoRA).
+3. Environment: `HF_TOKEN` (secret), `ENCODER=int8`, `PROMPT_ENHANCER=1`, `RESERVE_VRAM=1.5`,
+   `FILEBROWSER=1`, `FILEBROWSER_PASSWORD` (secret, 12+ символов), `LORA_NAME=<файл>`
+   (последние три — по желанию, см. раздел [LoRA](#lora)).
 4. Container Start Command — **JSON-форма**, не голая строка (пояснение в [docs/runpod.md](docs/runpod.md)):
 
    ```json
@@ -70,6 +73,28 @@
 Манифест — `lib/manifest.tsv`: там же sha256 каждого файла. Размер и хэш берутся из
 HF API (`/api/models/<repo>?blobs=true`), а не «примерно столько гигабайт».
 
+## LoRA
+
+Файлы `.safetensors` кладутся в `/workspace/loras` — это локальный volume disk
+(POSIX), поэтому новый файл виден ComfyUI после F5, без перезапуска пода.
+
+- **FileBrowser** (порт 8080): `https://<pod-id>-8080.proxy.runpod.net`, логин `admin`,
+  пароль из `FILEBROWSER_PASSWORD`. Закинуть файл в `loras/`.
+- **SFTP**: при включённом SSH (`PUBLIC_KEY`, порт 22) — `scp` в `/workspace/loras/`.
+- Если задан `LORA_NAME` (только имя файла), `setup.sh` создаёт копии воркфлоу
+  `*-lora.json`: `LoraLoaderModelOnly` уже вставлен **внутри сабграфа** между
+  `UNETLoader` и обоими `LTXVDualCFGGuider`. Для другого файла — один раз вручную:
+  **Enter subgraph** → `LoraLoaderModelOnly` → MODEL от `UNETLoader` на вход, её
+  MODEL — на гайдеры.
+- Вторая папка — `/workspace-global/models/loras` (переживает Terminate). Локальная
+  идёт первой, поэтому одноимённый файл из `/workspace/loras` выигрывает. Чтобы
+  сохранить LoRA навсегда: `cp /workspace/loras/x.safetensors /workspace-global/models/loras/`.
+- **Совместимость.** LoRA обучена под конкретную базу: файл с `ss_ltx_version: 2.3`
+  и `ss_sd_model_name: ltx-2.3-22b-dev` на LTX-2.5 distilled может дать слабый
+  эффект или не примениться. Трансформер здесь int8-convrot: применение LoRA к
+  квантованным весам зависит от поддержки в ComfyUI. Начинать с strength 0.5–0.8
+  и короткого клипа.
+
 ## Переменные окружения
 
 | Переменная | По умолчанию | Смысл |
@@ -78,8 +103,12 @@ HF API (`/api/models/<repo>?blobs=true`), а не «примерно столь�
 | `ENCODER` | `int8` | `int8` (13.2 ГБ) или `bf16` (26.3 ГБ) |
 | `PROMPT_ENHANCER` | `1` | качать ли `gemma4_e2b` (5.2 ГБ) для prompt enhancer |
 | `RESERVE_VRAM` | `1.5` | ГБ, оставляемые свободными в VRAM |
-| `MODEL_ROOT` | `/workspace/models` | куда класть веса (на global volume: `/workspace-global/models`) |
+| `MODEL_ROOT` | авто | куда класть веса: `/workspace-global/models`, иначе `/workspace/models` |
 | `STATE_ROOT` | `/workspace/comfy` | outputs/inputs/temp/воркфлоу (нужна обычная ФС) |
+| `LORA_DIR` | `/workspace/loras` | локальная папка LoRA: hot-reload, заливка через FileBrowser/SFTP |
+| `LORA_NAME` | — | имя файла LoRA, для которого сделать `*-lora.json` с готовой нодой |
+| `FILEBROWSER` | `0` | `1` — поднять FileBrowser (порт 8080) для заливки файлов |
+| `FILEBROWSER_PASSWORD` | — | пароль `admin`, 12+ символов; обязателен при `FILEBROWSER=1` |
 | `MOVE_MODE` | `auto` | `auto`/`rename`/`copy`: как переносить скачанный файл на место |
 | `PORT` | `8188` | порт ComfyUI |
 | `COMFYUI` | автопоиск | путь к ComfyUI, если раскладка образа другая |
@@ -102,8 +131,10 @@ HF API (`/api/models/<repo>?blobs=true`), а не «примерно столь�
   как модель до момента загрузки.
 - **Хэш считается один раз.** После успешной проверки рядом лежит `<файл>.verified`;
   на следующих стартах сверяется только размер, чтобы не хэшировать 21 ГБ каждый раз.
-- **Jupyter и FileBrowser не поднимаются.** Они есть в образе, но мы запускаем ComfyUI
-  напрямую, без `/start.sh` — заодно исчезает дыра «shell без пароля по ссылке».
+- **Jupyter не поднимается.** FileBrowser — только при `FILEBROWSER=1` и с паролем
+  12+; он нужен, чтобы заливать LoRA и забирать outputs. Root — `/workspace`
+  (локальный диск), не global volume: объектное хранилище не держит chmod/rename,
+  на которых FileBrowser спотыкается. Shell, который даёт Jupyter, не запускается.
 - **Кастомных нод нет.** T2V/I2V/FLF2V собраны на core-нодах ComfyUI.
 - **Воркфлоу с плейсхолдером.** В JSON вместо имени энкодера стоит `{{TEXT_ENCODER}}`,
   подстановка идёт при старте под профиль `int8`/`bf16`; отрендеренные копии кладутся в
@@ -119,6 +150,9 @@ HF API (`/api/models/<repo>?blobs=true`), а не «примерно столь�
 4. `prompt_enhance` в ноде LTX-2.5 выключен. Если включить — промпт перепишет обычная
    instruction-tuned Gemma 2B, и она может смягчить формулировки; для точности исходного
    промпта оставляй выключенным.
+5. **LoRA**: открыть FileBrowser на 8080, закинуть `.safetensors` в `loras/`, вернуться
+   в ComfyUI, F5. Появится в списке `LoraLoaderModelOnly`; при заданном `LORA_NAME` —
+   готовый воркфлоу `...-lora.json`.
 
 ## Диагностика
 
@@ -130,6 +164,9 @@ HF API (`/api/models/<repo>?blobs=true`), а не «примерно столь�
 | `CUDA out of memory` | 24 ГБ карта, длинный клип, большой megapixels | 48 ГБ; уменьшить megapixels/кадры, поднять `RESERVE_VRAM` |
 | в списках моделей два одинаковых пункта | такой файл уже вшит в образ | удалить вшитый (`/opt/comfyui-baked/models/...`) или игнорировать: наш путь идёт первым |
 | воркфлоу не открывается, «missing node» | открыт шаблон из Template Library | открывать из сайдбара Workflows |
+| LoRA не видна в списке | ComfyUI закэшировал листинг | F5; файл должен лежать в `/workspace/loras` |
+| LoRA не применяется или ошибка загрузки | LoRA от другой базы (LTX-2.3 dev) или int8-трансформер | strength 0.5–0.8; проверить `ss_ltx_version` в метаданных; базовый воркфлоу без LoRA |
+| FileBrowser не открылся | не задан `FILEBROWSER_PASSWORD` (12+) или не выставлен порт 8080 | смотреть лог пода; пароль — секретом, порт 8080 при создании |
 | первый старт долгий | качается 42.7 ГБ | нормально; прогресс в логах пода по файлам |
 
 ## Обновление
@@ -148,7 +185,9 @@ HF API (`/api/models/<repo>?blobs=true`), а не «примерно столь�
 - Энкодер abliterated: фильтры сняты. Ответственность за сгенерированный контент — на
   владельце пода; ToS RunPod и закон никто не отменял.
 - У ComfyUI нет аутентификации: URL прокси-порта 8188 — это доступ к генерации и к твоим
-  файлам на volume. Не публикуй его.
+  файлам на volume. Не публикуй его. FileBrowser на 8080 закрыт паролем
+  (`FILEBROWSER_PASSWORD`), но это запись в `/workspace` — пароль должен быть длинным
+  и не переиспользоваться.
 
 ## Проверки
 

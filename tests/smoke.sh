@@ -9,6 +9,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ROOT="$PWD"
 fail=0
 ok() { printf 'ok    %s\n' "$*"; }
+skip() { printf 'skip  %s\n' "$*"; }
 bad() {
     printf 'FAIL  %s\n' "$*"
     fail=$((fail + 1))
@@ -22,7 +23,8 @@ BIN="${tmp}/bin"
 COMFY="${tmp}/comfyui"
 MODELS="${tmp}/models"
 STATE="${tmp}/state"
-mkdir -p "$BIN" "${COMFY}/comfy" "${COMFY}/comfy_extras" "${COMFY}/.venv-cu128/bin" "$MODELS" "$STATE"
+LORAS="${tmp}/loras"
+mkdir -p "$BIN" "${COMFY}/comfy" "${COMFY}/comfy_extras" "${COMFY}/.venv-cu128/bin" "$MODELS" "$STATE" "$LORAS"
 
 # --- подставной ComfyUI ---
 cat >"${COMFY}/main.py" <<'PY'
@@ -81,6 +83,8 @@ PATH="${BIN}:$PATH" \
     ALLOW_CONTAINER_DISK=1 \
     MODEL_ROOT="$MODELS" \
     STATE_ROOT="$STATE" \
+    LORA_DIR="$LORAS" \
+    LORA_NAME="test-lora.safetensors" \
     COMFYUI="$COMFY" \
     bash setup.sh >"$log" 2>&1
 rc=$?
@@ -116,6 +120,12 @@ else
     bad "extra_model_paths.yaml не создан или указывает не туда"
 fi
 
+if grep -q -- "${LORAS}" "${STATE}/extra_model_paths.yaml"; then
+    ok "локальная папка LoRA в extra_model_paths.yaml"
+else
+    bad "локальная папка LoRA не попала в extra_model_paths.yaml"
+fi
+
 for wf in t2v i2v flf2v; do
     f="${STATE}/user/default/workflows/${wf}.json"
     if [[ -f "$f" ]] && grep -q "gemma4-12b-uncensored-heretic-dnn-int8convrot" "$f" && ! grep -q "{{TEXT_ENCODER" "$f"; then
@@ -125,10 +135,25 @@ for wf in t2v i2v flf2v; do
     fi
 done
 
+# Вариант с LoRA: нода внутри сабграфа, исходный воркфлоу не изменён
+for wf in t2v i2v flf2v; do
+    f="${STATE}/user/default/workflows/${wf}-lora.json"
+    if [[ -f "$f" ]] && grep -q "LoraLoaderModelOnly" "$f" && grep -q "test-lora.safetensors" "$f"; then
+        ok "воркфлоу ${wf}-lora.json с LoraLoaderModelOnly"
+    else
+        bad "воркфлоу ${wf}-lora.json не создан"
+    fi
+done
+if grep -q "LoraLoaderModelOnly" "${STATE}/user/default/workflows/t2v.json"; then
+    bad "базовый t2v.json изменён при генерации LoRA-варианта"
+else
+    ok "базовый t2v.json не изменён"
+fi
+
 # повторный прогон должен быть идемпотентным и не трогать воркфлоу
 before="$(sha256sum "${STATE}/user/default/workflows/t2v.json" | awk '{print $1}')"
 PATH="${BIN}:$PATH" HF_TOKEN="" ENCODER=int8 ALLOW_CONTAINER_DISK=1 MODEL_ROOT="$MODELS" STATE_ROOT="$STATE" \
-    COMFYUI="$COMFY" bash setup.sh >"${tmp}/setup2.log" 2>&1
+    LORA_DIR="$LORAS" LORA_NAME="test-lora.safetensors" COMFYUI="$COMFY" bash setup.sh >"${tmp}/setup2.log" 2>&1
 after="$(sha256sum "${STATE}/user/default/workflows/t2v.json" | awk '{print $1}')"
 if [[ "$before" == "$after" ]] && grep -q "уже есть на volume" "${tmp}/setup2.log"; then
     ok "повторный старт идемпотентен"
@@ -163,7 +188,7 @@ done
 if [[ -n "$neg" ]] && [[ "$(stat -c %d "$neg")" == "$(stat -c %d /)" ]]; then
     set +e
     PATH="${BIN}:$PATH" HF_TOKEN="" ENCODER=int8 MODEL_ROOT="${neg}/models" STATE_ROOT="$STATE" \
-        COMFYUI="$COMFY" bash setup.sh >"${tmp}/setup3.log" 2>&1
+        LORA_DIR="$LORAS" COMFYUI="$COMFY" bash setup.sh >"${tmp}/setup3.log" 2>&1
     rc3=$?
     set -e
     if ((rc3 != 0)) && grep -q "лежит на контейнерном диске" "${tmp}/setup3.log"; then
@@ -173,6 +198,18 @@ if [[ -n "$neg" ]] && [[ "$(stat -c %d "$neg")" == "$(stat -c %d /)" ]]; then
     fi
 else
     skip "проверка контейнерного диска (нет пути на одной ФС с /)"
+fi
+
+# FILEBROWSER=1 без пароля — это FATAL, а не открытый файловый менеджер по прокси-URL
+set +e
+PATH="${BIN}:$PATH" HF_TOKEN="" ENCODER=int8 ALLOW_CONTAINER_DISK=1 MODEL_ROOT="$MODELS" STATE_ROOT="$STATE" \
+    LORA_DIR="$LORAS" COMFYUI="$COMFY" FILEBROWSER=1 FILEBROWSER_PASSWORD="" bash setup.sh >"${tmp}/setup4.log" 2>&1
+rc4=$?
+set -e
+if ((rc4 != 0)) && grep -q "FILEBROWSER_PASSWORD" "${tmp}/setup4.log"; then
+    ok "FileBrowser без пароля отвергается"
+else
+    bad "FileBrowser стартует без пароля (rc=$rc4)"
 fi
 
 if ((fail > 0)); then

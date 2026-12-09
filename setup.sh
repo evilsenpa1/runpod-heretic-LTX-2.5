@@ -15,14 +15,18 @@ source "${HERE}/lib/download.sh"
 
 MODEL_ROOT="${MODEL_ROOT:-}"
 STATE_ROOT="${STATE_ROOT:-/workspace/comfy}"
+LORA_DIR="${LORA_DIR:-/workspace/loras}"
+LORA_NAME="${LORA_NAME:-}"
 ENCODER="${ENCODER:-int8}"
 PROMPT_ENHANCER="${PROMPT_ENHANCER:-1}"
 RESERVE_VRAM="${RESERVE_VRAM:-1.5}"
 PORT="${PORT:-8188}"
 HF_TOKEN="${HF_TOKEN:-}"
 MOVE_MODE="${MOVE_MODE:-auto}"
+FILEBROWSER="${FILEBROWSER:-0}"
+FILEBROWSER_PASSWORD="${FILEBROWSER_PASSWORD:-}"
 
-export MODEL_ROOT STATE_ROOT HF_TOKEN MOVE_MODE
+export MODEL_ROOT STATE_ROOT LORA_DIR LORA_NAME HF_TOKEN MOVE_MODE
 
 case "$ENCODER" in
     int8 | bf16) ;;
@@ -32,8 +36,13 @@ case "$PROMPT_ENHANCER" in
     0 | 1) ;;
     *) die "PROMPT_ENHANCER должен быть 0 или 1, получено '${PROMPT_ENHANCER}'" ;;
 esac
+case "$FILEBROWSER" in
+    0 | 1) ;;
+    *) die "FILEBROWSER должен быть 0 или 1, получено '${FILEBROWSER}'" ;;
+esac
 
 [[ "$STATE_ROOT" = /* ]] || die "STATE_ROOT должен быть абсолютным путём: '${STATE_ROOT}'"
+[[ "$LORA_DIR" = /* ]] || die "LORA_DIR должен быть абсолютным путём: '${LORA_DIR}'"
 
 resolve_model_root
 log "состояние: ${STATE_ROOT}"
@@ -51,6 +60,7 @@ check_gpu
 ensure_layout
 probe_move_mode
 maybe_start_sshd
+maybe_start_filebrowser
 
 wait_for_models_visible "${HERE}/lib/manifest.tsv"
 missing="$(manifest_missing_bytes "${HERE}/lib/manifest.tsv")"

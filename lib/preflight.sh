@@ -172,7 +172,8 @@ probe_move_mode() {
 ensure_layout() {
     mkdir -p \
         "${MODEL_ROOT}"/{checkpoints,diffusion_models,text_encoders,vae,loras,latent_upscale_models,model_patches,upscale_models,audio_encoders} \
-        "${STATE_ROOT}"/{output,input,temp,user/default/workflows}
+        "${STATE_ROOT}"/{output,input,temp,user/default/workflows} \
+        "${LORA_DIR}"
 }
 
 # SSH. Мы не запускаем /start.sh образа, поэтому sshd сам не поднимется, а значит
@@ -203,6 +204,45 @@ maybe_start_sshd() {
     else
         warn "sshd не стартовал — отладка останется только по логам"
     fi
+}
+
+# FileBrowser уже есть в образе, но не стартует: мы обходим /start.sh. Он нужен,
+# чтобы заливать LoRA мышкой и забирать outputs. Root — локальный /workspace,
+# а не global volume: объектное хранилище не держит chmod/rename, на которых
+# FileBrowser спотыкается. Пароль обязателен: порт 8080 виден по прокси-URL.
+maybe_start_filebrowser() {
+    [[ "${FILEBROWSER:-0}" == "1" ]] || return 0
+
+    if ((${#FILEBROWSER_PASSWORD} < 12)); then
+        die "FILEBROWSER=1 требует FILEBROWSER_PASSWORD не короче 12 символов (порт 8080 доступен по прокси-URL)"
+    fi
+    if ! have filebrowser; then
+        die "FILEBROWSER=1, но бинарь filebrowser в образе не найден. Убери FILEBROWSER или используй SSH/SFTP."
+    fi
+
+    local dir="/workspace/runpod-slim" db="/workspace/runpod-slim/filebrowser.db"
+    mkdir -p "$dir"
+
+    if [[ ! -f "$db" ]]; then
+        if ! (
+            cd "$dir" &&
+                filebrowser config init &&
+                filebrowser config set --address 0.0.0.0 &&
+                filebrowser config set --port 8080 &&
+                filebrowser config set --root /workspace &&
+                filebrowser config set --auth.method=json &&
+                filebrowser users add admin "$FILEBROWSER_PASSWORD" --perm.admin
+        ) >/dev/null 2>&1; then
+            warn "FileBrowser не инициализировался (другая версия в образе?) — заливай LoRA через SSH/SFTP"
+            return 0
+        fi
+    else
+        (cd "$dir" && filebrowser users update admin --password "$FILEBROWSER_PASSWORD") >/dev/null 2>&1 ||
+            warn "FileBrowser: не обновил пароль admin (база от другой версии?)"
+    fi
+
+    (cd "$dir" && nohup filebrowser >/workspace/filebrowser.log 2>&1 &)
+    log "FileBrowser: порт 8080, root /workspace, пользователь admin (пароль из FILEBROWSER_PASSWORD)"
 }
 
 device_of() { stat -c %d "$1" 2>/dev/null || printf 'x'; }
@@ -244,7 +284,16 @@ resolve_model_root() {
 # Модели лежат на volume, код ComfyUI остаётся в образе — версия не дрейфует,
 # бут занимает секунды. is_default: true ставит наш путь первым в поиске.
 write_extra_paths() {
-    local f="${STATE_ROOT}/extra_model_paths.yaml"
+    local f="${STATE_ROOT}/extra_model_paths.yaml" loras_yaml
+    # Локальная папка идёт первой: ComfyUI берёт первый найденный путь, так что
+    # залитая мышкой LoRA перекрывает одноимённую на global volume.
+    if [[ "$LORA_DIR" == "${MODEL_ROOT}/loras" ]]; then
+        loras_yaml='  loras: loras'
+    else
+        loras_yaml="  loras: |
+    ${LORA_DIR}
+    loras"
+    fi
     cat >"$f" <<YAML
 # Сгенерировано setup.sh. Не редактировать: перезапишется при старте.
 ltx25:
@@ -254,7 +303,7 @@ ltx25:
   diffusion_models: diffusion_models
   text_encoders: text_encoders
   vae: vae
-  loras: loras
+${loras_yaml}
   latent_upscale_models: latent_upscale_models
   model_patches: model_patches
   upscale_models: upscale_models
@@ -299,7 +348,7 @@ encoder_url() {
 # перезаписываем — там могут быть правки пользователя.
 render_workflows() {
     local dst="${STATE_ROOT}/user/default/workflows"
-    local enc enc_url f base out
+    local enc enc_url f base out lora_out tmp
     enc="$(encoder_filename)"
     enc_url="$(encoder_url)"
     mkdir -p "$dst"
@@ -308,18 +357,42 @@ render_workflows() {
         [[ -f "$f" ]] || continue
         base="$(basename "$f")"
         out="${dst}/${base}"
-        if [[ -f "$out" ]]; then
+        if [[ ! -f "$out" ]]; then
+            sed -e "s|{{TEXT_ENCODER_URL}}|${enc_url}|g" -e "s|{{TEXT_ENCODER}}|${enc}|g" "$f" >"${out}.tmp"
+            python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "${out}.tmp" \
+                || die "отрендеренный ${base} — невалидный JSON"
+            if grep -q '{{TEXT_ENCODER' "${out}.tmp"; then
+                rm -f "${out}.tmp"
+                die "в ${base} остался неразвёрнутый плейсхолдер {{TEXT_ENCODER...}}"
+            fi
+            mv "${out}.tmp" "$out"
+            log "воркфлоу ${base} -> ${out}"
+        else
             log "воркфлоу ${base} уже есть на volume, не трогаю"
-            continue
         fi
-        sed -e "s|{{TEXT_ENCODER_URL}}|${enc_url}|g" -e "s|{{TEXT_ENCODER}}|${enc}|g" "$f" >"${out}.tmp"
-        python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "${out}.tmp" \
-            || die "отрендеренный ${base} — невалидный JSON"
-        if grep -q '{{TEXT_ENCODER' "${out}.tmp"; then
-            rm -f "${out}.tmp"
-            die "в ${base} остался неразвёрнутый плейсхолдер {{TEXT_ENCODER...}}"
+
+        # Отдельная копия с LoRA внутри сабграфа: исходный воркфлоу остаётся
+        # нетронутым, а в сайдбаре появляется вариант, где LoRA уже подключена.
+        if [[ -n "${LORA_NAME:-}" ]]; then
+            lora_out="${dst}/${base%.json}-lora.json"
+            if [[ -f "$lora_out" ]]; then
+                log "воркфлоу ${base%.json}-lora.json уже есть на volume, не трогаю"
+                continue
+            fi
+            tmp="${lora_out}.tmp"
+            sed -e "s|{{TEXT_ENCODER_URL}}|${enc_url}|g" -e "s|{{TEXT_ENCODER}}|${enc}|g" "$f" >"$tmp"
+            python3 "${HERE}/lib/lora_workflow.py" "$tmp" "${tmp}.out" "$LORA_NAME" \
+                || {
+                    rm -f "$tmp" "${tmp}.out"
+                    die "не смог добавить LoRA в ${base}"
+                }
+            if ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "${tmp}.out"; then
+                rm -f "$tmp" "${tmp}.out"
+                die "воркфлоу ${base%.json}-lora.json — невалидный JSON"
+            fi
+            mv "${tmp}.out" "$lora_out"
+            rm -f "$tmp"
+            log "воркфлоу ${base%.json}-lora.json (LoRA: ${LORA_NAME}) -> ${lora_out}"
         fi
-        mv "${out}.tmp" "$out"
-        log "воркфлоу ${base} -> ${out}"
     done
 }
