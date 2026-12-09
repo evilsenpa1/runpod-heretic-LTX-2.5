@@ -161,6 +161,25 @@ manifest_select() {
     ' "$manifest"
 }
 
+# Global volume — объектное хранилище с eventual consistency: файл, записанный в
+# прошлой сессии, может не появиться в листинге сразу. Если маркер .verified есть,
+# а самого файла не видно, ждём, а не качаем 40 ГБ заново.
+wait_for_models_visible() {
+    local manifest="$1" attempt missing_but_marked profile repo src dest bytes sha
+    for attempt in 1 2 3; do
+        missing_but_marked=0
+        while IFS='|' read -r profile repo src dest bytes sha; do
+            [[ -z "${dest:-}" ]] && continue
+            [[ -f "${MODEL_ROOT}/${dest}.verified" ]] || continue
+            [[ -f "${MODEL_ROOT}/${dest}" ]] && continue
+            missing_but_marked=1
+        done < <(manifest_select "$manifest")
+        ((missing_but_marked)) || return 0
+        warn "маркер .verified есть, файла не видно (том ещё не отдал листинг) — жду 5 с, попытка ${attempt}/3"
+        sleep 5
+    done
+}
+
 # Сколько байт ещё нужно скачать (для проверки свободного места до загрузки).
 manifest_missing_bytes() {
     local manifest="$1" total=0 profile repo src dest bytes sha

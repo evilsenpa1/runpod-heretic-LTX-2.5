@@ -15,7 +15,8 @@ bad() {
 }
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+neg="$(mktemp -d "$HOME/.ltx25-smoke-XXXXXX" 2>/dev/null || echo "")"
+trap 'rm -rf "$tmp" "$neg"' EXIT
 
 BIN="${tmp}/bin"
 COMFY="${tmp}/comfyui"
@@ -77,6 +78,7 @@ PATH="${BIN}:$PATH" \
     HF_TOKEN="" \
     ENCODER=int8 \
     PROMPT_ENHANCER=1 \
+    ALLOW_CONTAINER_DISK=1 \
     MODEL_ROOT="$MODELS" \
     STATE_ROOT="$STATE" \
     COMFYUI="$COMFY" \
@@ -125,7 +127,7 @@ done
 
 # повторный прогон должен быть идемпотентным и не трогать воркфлоу
 before="$(sha256sum "${STATE}/user/default/workflows/t2v.json" | awk '{print $1}')"
-PATH="${BIN}:$PATH" HF_TOKEN="" ENCODER=int8 MODEL_ROOT="$MODELS" STATE_ROOT="$STATE" \
+PATH="${BIN}:$PATH" HF_TOKEN="" ENCODER=int8 ALLOW_CONTAINER_DISK=1 MODEL_ROOT="$MODELS" STATE_ROOT="$STATE" \
     COMFYUI="$COMFY" bash setup.sh >"${tmp}/setup2.log" 2>&1
 after="$(sha256sum "${STATE}/user/default/workflows/t2v.json" | awk '{print $1}')"
 if [[ "$before" == "$after" ]] && grep -q "уже есть на volume" "${tmp}/setup2.log"; then
@@ -155,6 +157,23 @@ for mode in rename copy; do
         bad "promote_file в режиме ${mode}"
     fi
 done
+
+# Модели на контейнерном диске без явного разрешения — это FATAL, а не тихая
+# загрузка 40 ГБ в контейнер (проверяем только если есть путь на той же ФС, что /)
+if [[ -n "$neg" ]] && [[ "$(stat -c %d "$neg")" == "$(stat -c %d /)" ]]; then
+    set +e
+    PATH="${BIN}:$PATH" HF_TOKEN="" ENCODER=int8 MODEL_ROOT="${neg}/models" STATE_ROOT="$STATE" \
+        COMFYUI="$COMFY" bash setup.sh >"${tmp}/setup3.log" 2>&1
+    rc3=$?
+    set -e
+    if ((rc3 != 0)) && grep -q "лежит на контейнерном диске" "${tmp}/setup3.log"; then
+        ok "модели на контейнерном диске отвергаются"
+    else
+        bad "нет отказа при MODEL_ROOT на контейнерном диске (rc=$rc3)"
+    fi
+else
+    skip "проверка контейнерного диска (нет пути на одной ФС с /)"
+fi
 
 if ((fail > 0)); then
     printf '\nпровалено проверок: %d\n' "$fail"

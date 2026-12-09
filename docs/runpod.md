@@ -4,41 +4,53 @@
 
 ## 1. Хранилище
 
-Два рабочих варианта. Первый — на бесплатных 100 ГБ global volume.
+**Network volume не нужен** — и это важно: он привязывает под к одному датацентру, из-за
+чего потом приходится «гоняться за видеокартами». Наша схема: модели на global volume
+(он не привязан к региону), рабочая папка — на локальном volume disk.
 
-### Вариант A: global volume под модели (бесплатно)
-
-Global volume — объектное хранилище: первые **100 ГБ бесплатны**, оно не привязано
-к датацентру (модели доступны с любой GPU в любом регионе). Но POSIX у него урезан:
-нет атомарного rename, нет прав на файлы, нет блокировок, eventual consistency.
-Поэтому модели — можно, всё остальное — нет.
+### Схема (рекомендуемая)
 
 | Что | Куда | Размер |
 |---|---|---|
 | Модели | **global volume** → mount path `/workspace-global` | 42.7 ГБ (`ENCODER=int8`) |
-| outputs, input, temp, воркфлоу | **volume disk** → `/workspace` | 20 ГБ |
-| образ ComfyUI + venv | container disk | 40 ГБ |
+| outputs, input, temp, воркфлоу | **volume disk** (локальный) → `/workspace` | 10–20 ГБ |
+| образ ComfyUI + зависимости | container disk | 40 ГБ |
 
 Env: `MODEL_ROOT=/workspace-global/models`, `STATE_ROOT=/workspace/comfy`.
 
-Важно: mount path global volume меняется при деплое (по умолчанию `/workspace`).
-Поставь `/workspace-global` вручную, иначе он займёт `/workspace` и локальный
-volume disk туда не встанет.
+Volume disk живёт вместе с подом: на Terminate пропадает (скачивать результаты заранее),
+на Stop сохраняется. Зато он не мешает ставить под в любой датацентр, где сейчас есть
+подходящая карта.
+
+Global volume — объектное хранилище: первые **100 ГБ бесплатны**, нет атомарного rename,
+нет прав на файлы, никаких блокировок, eventual consistency. Для чтения больших весов это
+ровно тот сценарий, под который он сделан; для temp/outputs — нет.
+
+Важно: mount path global volume задаётся при деплое (по умолчанию `/workspace`).
+Поставь `/workspace-global` вручную, иначе он займёт `/workspace`.
 
 Почему именно так — из документации Runpod: шаблоны, которые ставят Python-окружение
 в `/workspace`, с global volume не работают (среда требует chmod и atomic rename).
-Наш `setup.sh` **не** ставит venv на volume: ComfyUI и его окружение живут в образе,
-на volume — только веса и результаты. Поэтому ограничение нас не касается, но
-`/workspace` всё равно должен быть нормальной ФС: ComfyUI пишет туда temp мелкими
-файлами и сохраняет видео.
+Наш `setup.sh` **не** ставит venv на volume: ComfyUI и все зависимости живут в образе
+(в системном python3.12), на volume — только веса и результаты. Поэтому ограничение нас
+не касается, но `/workspace` всё равно должен быть нормальной ФС: ComfyUI пишет туда temp
+мелкими файлами и сохраняет видео.
 
-Что скрипт делает сам: на старте пробует rename в `MODEL_ROOT`. Если не работает —
-переключается на «скачать в `.part`, проверить sha256, скопировать, удалить» и пишет
-об этом в лог. Ручной `MOVE_MODE=copy` включает это принудительно.
+Что скрипт делает сам:
+
+- **проверяет, что `MODEL_ROOT` на томе**, и падает с `FATAL`, если он оказался на
+  контейнерном диске (иначе 40 ГБ уехали бы в контейнер и пропали). Осознанный обходной
+  путь — `ALLOW_CONTAINER_DISK=1`;
+- пробует `rename` в `MODEL_ROOT`: если не работает (объектное хранилище) — переключается
+  на «скачать в `.part`, проверить sha256, скопировать, удалить»;
+- если маркер `.verified` есть, а файла не видно (global volume ещё не отдал листинг) —
+  ждёт до 15 секунд, а не качает 40 ГБ заново;
+- `MODEL_ROOT` можно не задавать вообще: подхватит `/workspace-global/models`, а если его
+  нет — `/workspace/models`.
 
 **Предупреждение «Unsupported volume type» на странице деплоя — ожидаемое.** Runpod
-показывает его по образу (`runpod/comfyui` в своём `/start.sh` ставит Python-окружение
-в `/workspace`), а не по нашей старт-команде: `entrypoint` переопределён, `/start.sh`
+показывает его по образу (`runpod/comfyui` в своём `/start.sh` создаёт venv в
+`/workspace`), а не по нашей старт-команде: `entrypoint` переопределён, `/start.sh`
 не запускается. Деплой это предупреждение не блокирует. Единственное условие, при
 котором оно становится правдой: global volume смонтирован в `/workspace` — так делать
 нельзя, только `/workspace-global`.
@@ -53,16 +65,16 @@ tr '\0' ' ' </proc/1/cmdline; echo             # должен быть python ma
 
 Стоимость: storage бесплатный, но **запросы к global volume платные** (Class B, чтения,
 $0.0005 за 1000). Модель 21.5 ГБ при каждой генерации перечитывается (с кэшем в RAM),
-поэтому при активной работе смотри биллинг: если запросы набегают, network volume за
-$0.07/ГБ/мес окажется дешевле и быстрее.
+поэтому при активной работе смотри биллинг.
 
-### Вариант B: network volume (платно, проще)
+### Если нужен network volume (не советую без причины)
 
-- **Create Network Volume** → **100 ГБ**, датацентр — тот же, где будешь брать GPU
-  (привязан к датацентру, уменьшить нельзя — только увеличить).
-- Монтируется в `/workspace`; `MODEL_ROOT=/workspace/models` (по умолчанию).
+- **Create Network Volume** → датацентр — тот же, где будешь брать GPU; уменьшить потом
+  нельзя, только увеличить.
+- Монтируется в `/workspace`; `MODEL_ROOT=/workspace/models`.
 - Полноценный POSIX и быстрые записи, $0.07/ГБ/мес независимо от того, запущен под или нет.
-- Минус: GPU можно арендовать только в этом датацентре.
+- **Минус, из-за которого мы его не используем:** GPU можно арендовать только в этом
+  датацентре. Именно это превращается в «гоняться за картами».
 
 `df` на global volume может не отдавать свободное место — скрипт это переживает и
 пишет предупреждение вместо падения.
@@ -92,7 +104,7 @@ $0.07/ГБ/мес окажется дешевле и быстрее.
 | Template Name | `LTX-2.5 heretic` |
 | Container Image | `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8` |
 | Container Disk | `40 GB` |
-| Volume | **A:** global volume → `/workspace-global` + volume disk 20 ГБ → `/workspace`<br>**B:** network volume 100 ГБ → `/workspace` |
+| Volume | **global volume** → mount path `/workspace-global`<br>+ **volume disk** 20 ГБ → `/workspace` |
 | Expose HTTP Ports | `8188` |
 | Expose TCP Ports | `22` — только если нужен SSH (см. ниже) |
 
@@ -126,9 +138,10 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 | `PROMPT_ENHANCER` | `1` | нет |
 | `RESERVE_VRAM` | `1.5` | нет |
 | `PORT` | `8188` | нет |
-| `MODEL_ROOT` | `/workspace-global/models` (вариант A) или `/workspace/models` (вариант B) | да для варианта A |
+| `MODEL_ROOT` | авто (`/workspace-global/models`, затем `/workspace/models`) | нет |
 | `STATE_ROOT` | `/workspace/comfy` | нет |
 | `MOVE_MODE` | `auto` | нет (`auto`/`rename`/`copy`) |
+| `ALLOW_CONTAINER_DISK` | `0` | нет (`1` разрешает модели на контейнерном диске) |
 
 `HF_TOKEN` добавь как **Secret**, а не обычной переменной: он попадает в env контейнера.
 
@@ -149,8 +162,21 @@ Ports — `setup.sh` сам создаст `authorized_keys` и запустит
 JSON, который задаёт entrypoint явно:
 
 ```json
-{"entrypoint":["/bin/bash","-c"],"cmd":["rm -rf /opt/ltx25 && git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh"]}
+{"entrypoint":["/bin/bash","-c"],"cmd":["(printf 'nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n' > /etc/resolv.conf || true); for i in $(seq 1 30); do rm -rf /opt/ltx25; if git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25; then exec bash /opt/ltx25/setup.sh; fi; echo clone failed $i/30; sleep 10; done; echo FATAL repo unreachable; sleep 3600"]}
 ```
+
+Три вещи в этой команде не случайны:
+
+- **`printf ... > /etc/resolv.conf`** — контейнер на Runpod иногда стартует раньше DNS,
+  и `git clone` падает с `Could not resolve host: github.com`. Публичные резолверы
+  снимают проблему; `|| true` — на случай, если файл примонтирован только для чтения.
+- **Цикл из 30 попыток по 10 секунд** — сеть в новом датацентре может подняться не сразу.
+- **`rm -rf /opt/ltx25` на каждой попытке** — иначе повторный клон упирается в
+  «destination path already exists».
+
+Если после 30 попыток репозиторий так и не скачался, контейнер печатает `FATAL` и
+уходит в `sleep 3600` — без цикла перезапусков, но и без работы. В этом случае под
+надо остановить и запустить заново: на практике помогает со второй попытки.
 
 `rm -rf` перед клоном обязателен: если скрипт упадёт с `FATAL`, контейнер завершится,
 Runpod перезапустит его с той же командой, и без очистки `git clone` будет падать на

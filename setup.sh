@@ -13,7 +13,7 @@ source "${HERE}/lib/preflight.sh"
 # shellcheck source=lib/download.sh
 source "${HERE}/lib/download.sh"
 
-MODEL_ROOT="${MODEL_ROOT:-/workspace/models}"
+MODEL_ROOT="${MODEL_ROOT:-}"
 STATE_ROOT="${STATE_ROOT:-/workspace/comfy}"
 ENCODER="${ENCODER:-int8}"
 PROMPT_ENHANCER="${PROMPT_ENHANCER:-1}"
@@ -33,10 +33,9 @@ case "$PROMPT_ENHANCER" in
     *) die "PROMPT_ENHANCER должен быть 0 или 1, получено '${PROMPT_ENHANCER}'" ;;
 esac
 
-[[ "$MODEL_ROOT" = /* ]] || die "MODEL_ROOT должен быть абсолютным путём: '${MODEL_ROOT}'"
 [[ "$STATE_ROOT" = /* ]] || die "STATE_ROOT должен быть абсолютным путём: '${STATE_ROOT}'"
 
-log "модели: ${MODEL_ROOT}"
+resolve_model_root
 log "состояние: ${STATE_ROOT}"
 log "энкодер: ${ENCODER}, prompt enhancer: ${PROMPT_ENHANCER}"
 
@@ -50,10 +49,10 @@ check_cuda "$PY"
 check_gpu
 
 ensure_layout
-check_model_mount
 probe_move_mode
 maybe_start_sshd
 
+wait_for_models_visible "${HERE}/lib/manifest.tsv"
 missing="$(manifest_missing_bytes "${HERE}/lib/manifest.tsv")"
 if ((missing > 0)) && [[ -z "$HF_TOKEN" ]]; then
     die "нужно скачать $(human_size "$missing"), а HF_TOKEN пуст. Сделай read-токен на huggingface.com/settings/tokens и прими лицензию на huggingface.co/Lightricks/LTX-2.5"
@@ -71,6 +70,7 @@ exec "$PY" main.py \
     --listen 0.0.0.0 \
     --port "$PORT" \
     --disable-auto-launch \
+    --enable-cors-header \
     --extra-model-paths-config "${STATE_ROOT}/extra_model_paths.yaml" \
     --output-directory "${STATE_ROOT}/output" \
     --input-directory "${STATE_ROOT}/input" \

@@ -10,24 +10,24 @@
 ## Требования
 
 - GPU **48 ГБ** (L40S / RTX A6000 / RTX PRO 6000). Меньше 24 ГБ не поедет: только int8-трансформер весит 21.5 ГБ.
-- Хранилище на 42.7 ГБ моделей: **global volume** (первые 100 ГБ бесплатны, не привязан к датацентру)
-  либо **network volume** 80+ ГБ ($0.07/ГБ/мес, но GPU только в его датацентре).
-- Локальный **volume disk** ~20 ГБ на `/workspace` — под outputs, input, temp и воркфлоу:
-  global volume для этого не годится (нет atomic rename и прав, ComfyUI пишет туда мелко и часто).
+- Хранилище на 42.7 ГБ моделей: **global volume** (первые 100 ГБ бесплатны, не привязан к датацентру).
+  Network volume **не нужен** — он привязывает под к одному ДЦ.
+- Локальный **volume disk** ~20 ГБ на `/workspace` — под outputs, input, temp и воркфлоу
+  (global volume для этого не годится: нет atomic rename и прав).
 - **HF read-токен** и принятая лицензия на [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (кнопка *Agree and Access*): трансформер и VAE отдаются только авторизованным.
 - Образ ComfyUI с версией **≥ 0.35.0** (`LTXVDualCFGGuider`); проверено на серии
   `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`.
 
 ## Деплой
 
-1. Хранилище: global volume на `/workspace-global` (модели) + volume disk 20 ГБ на `/workspace`;
-   либо network volume 100 ГБ на `/workspace`. Детали и цены — в [docs/runpod.md](docs/runpod.md).
+1. Хранилище: global volume на `/workspace-global` (модели) + volume disk 20 ГБ на `/workspace`.
+   Network volume не нужен. Детали и цены — в [docs/runpod.md](docs/runpod.md).
 2. Взять образ `runpod/comfyui:1.5.0-comfyuiv0.35.0-cuda12.8`, container disk **40 ГБ**, GPU 48 ГБ, порт **8188**.
 3. Environment: `HF_TOKEN` (secret), `ENCODER=int8`, `PROMPT_ENHANCER=1`, `RESERVE_VRAM=1.5`.
 4. Container Start Command — **JSON-форма**, не голая строка (пояснение в [docs/runpod.md](docs/runpod.md)):
 
    ```json
-   {"entrypoint":["/bin/bash","-c"],"cmd":["rm -rf /opt/ltx25 && git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25 && exec bash /opt/ltx25/setup.sh"]}
+   {"entrypoint":["/bin/bash","-c"],"cmd":["(printf 'nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n' > /etc/resolv.conf || true); for i in $(seq 1 30); do rm -rf /opt/ltx25; if git clone --depth 1 https://github.com/evilsenpa1/runpod-heretic-LTX-2.5 /opt/ltx25; then exec bash /opt/ltx25/setup.sh; fi; echo clone failed $i/30; sleep 10; done; echo FATAL repo unreachable; sleep 3600"]}
    ```
 
    Для приватного репозитория clone упадёт — либо сделай репозиторий публичным, либо

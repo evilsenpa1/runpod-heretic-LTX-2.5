@@ -205,19 +205,40 @@ maybe_start_sshd() {
     fi
 }
 
-# Частая ошибка: деплой без примонтированного volume — тогда модельный путь тихо
-# создаётся на контейнерном диске, туда уезжают 42 ГБ и всё это исчезает на Stop.
-check_model_mount() {
-    local root_dev dir_dev
-    root_dev="$(stat -c %d / 2>/dev/null || echo 0)"
-    dir_dev="$(stat -c %d "$MODEL_ROOT" 2>/dev/null || echo 1)"
-    ((root_dev == dir_dev)) || return 0
+device_of() { stat -c %d "$1" 2>/dev/null || printf 'x'; }
 
-    if [[ "$MODEL_ROOT" == /workspace-global/* ]]; then
-        warn "в ${MODEL_ROOT} нет примонтированного global volume — файлы уйдут на контейнерный диск и пропадут при остановке пода. Примонтируй volume в /workspace-global."
-    else
-        warn "${MODEL_ROOT} на одном устройстве с / (контейнерный диск): модели не переживут остановку пода. Проверь, что volume смонтирован."
+# MODEL_ROOT: если не задан — берём первый примонтированный том. Если задан, но
+# лежит на контейнерном диске — это ошибка, а не предупреждение: иначе 40 ГБ
+# молча уедут в контейнер и пропадут при остановке пода.
+resolve_model_root() {
+    local root_dev
+    root_dev="$(device_of /)"
+
+    if [[ -z "${MODEL_ROOT:-}" ]]; then
+        local cand parent
+        for cand in /workspace-global/models /workspace/models; do
+            parent="${cand%/models}"
+            [[ -d "$parent" ]] || continue
+            if [[ "$(device_of "$parent")" != "$root_dev" ]]; then
+                MODEL_ROOT="$cand"
+                log "MODEL_ROOT не задан, беру ${MODEL_ROOT} (том примонтирован)"
+                break
+            fi
+        done
+        [[ -n "${MODEL_ROOT:-}" ]] || die "не вижу примонтированного тома для моделей. Примонтируй global volume в /workspace-global (mount path задаётся при деплое) или задай MODEL_ROOT явно."
     fi
+
+    mkdir -p "$MODEL_ROOT" || die "не могу создать ${MODEL_ROOT}"
+
+    if [[ "$(device_of "$MODEL_ROOT")" == "$root_dev" ]]; then
+        if [[ "${ALLOW_CONTAINER_DISK:-0}" == "1" ]]; then
+            warn "MODEL_ROOT на контейнерном диске (ALLOW_CONTAINER_DISK=1): модели пропадут при Stop"
+            return 0
+        fi
+        die "${MODEL_ROOT} лежит на контейнерном диске, а не на томе — 39.8 GiB уйдут в никуда и исчезнут при остановке пода. Примонтируй global volume в /workspace-global. Если так и задумано — ALLOW_CONTAINER_DISK=1."
+    fi
+
+    log "модели: ${MODEL_ROOT} (том на месте)"
 }
 
 # Модели лежат на volume, код ComfyUI остаётся в образе — версия не дрейфует,
