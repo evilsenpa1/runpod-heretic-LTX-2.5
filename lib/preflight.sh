@@ -432,7 +432,13 @@ start_comfy_auth_proxy() {
     fi
 
     printf '%s:%s\n' "$user" "$(openssl passwd -apr1 "$pass")" >/etc/nginx/ltx.htpasswd
-    chmod 640 /etc/nginx/ltx.htpasswd
+    # Воркеры nginx бегут под www-data: root:root 640 = 500 на каждый запрос.
+    if getent group www-data >/dev/null 2>&1; then
+        chown root:www-data /etc/nginx/ltx.htpasswd
+        chmod 640 /etc/nginx/ltx.htpasswd
+    else
+        chmod 644 /etc/nginx/ltx.htpasswd
+    fi
 
     cat >/etc/nginx/conf.d/ltx.conf <<EOF
 map \$http_upgrade \$ltx_connection {
