@@ -25,6 +25,8 @@ HF_TOKEN="${HF_TOKEN:-}"
 MOVE_MODE="${MOVE_MODE:-auto}"
 FILEBROWSER="${FILEBROWSER:-0}"
 FILEBROWSER_PASSWORD="${FILEBROWSER_PASSWORD:-}"
+COMFY_AUTH="${COMFY_AUTH:-}"
+COMFY_BIND="${COMFY_BIND:-0.0.0.0}"
 
 export MODEL_ROOT STATE_ROOT LORA_DIR LORA_NAME HF_TOKEN MOVE_MODE
 
@@ -62,6 +64,17 @@ probe_move_mode
 maybe_start_sshd
 maybe_start_filebrowser
 
+# С паролем ComfyUI уходит на loopback, а наружу смотрит nginx на PORT.
+if [[ -n "$COMFY_AUTH" ]]; then
+    start_comfy_auth_proxy
+    COMFY_LISTEN=127.0.0.1
+    COMFY_PORT=$((PORT + 1))
+else
+    COMFY_LISTEN="$COMFY_BIND"
+    COMFY_PORT="$PORT"
+fi
+start_reverse_tunnel "$COMFY_PORT"
+
 wait_for_models_visible "${HERE}/lib/manifest.tsv"
 missing="$(manifest_missing_bytes "${HERE}/lib/manifest.tsv")"
 if ((missing > 0)) && [[ -z "$HF_TOKEN" ]]; then
@@ -74,11 +87,11 @@ write_extra_paths
 render_workflows
 download_manifest "${HERE}/lib/manifest.tsv"
 
-log "запускаю ComfyUI на 0.0.0.0:${PORT}"
+log "запускаю ComfyUI на ${COMFY_LISTEN}:${COMFY_PORT}"
 cd "$COMFYUI"
 exec "$PY" main.py \
-    --listen 0.0.0.0 \
-    --port "$PORT" \
+    --listen "$COMFY_LISTEN" \
+    --port "$COMFY_PORT" \
     --disable-auto-launch \
     --enable-cors-header \
     --extra-model-paths-config "${STATE_ROOT}/extra_model_paths.yaml" \

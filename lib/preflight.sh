@@ -396,3 +396,111 @@ render_workflows() {
         fi
     done
 }
+
+# Basic auth на публичном порту ComfyUI.
+#
+# Прокси RunPod отдаёт 8188 в интернет без пароля, а туда теперь ходит не только
+# браузер, но и агент из соседнего пода. nginx слушает PORT и требует логин,
+# ComfyUI остаётся на 127.0.0.1:(PORT+1) — снаружи до него не достучаться.
+start_comfy_auth_proxy() {
+    [[ "$COMFY_AUTH" == "auto" ]] || {
+        local u="${COMFY_AUTH%%:*}" p="${COMFY_AUTH#*:}"
+        [[ "$COMFY_AUTH" == *:* && -n "$u" && -n "$p" ]] ||
+            die "COMFY_AUTH должен быть 'user:password' или 'auto', получено '${COMFY_AUTH}'"
+    }
+
+    if ! have nginx; then
+        log "ставлю nginx: basic auth на ${PORT}"
+        apt-get update -qq &&
+            { apt-get install -y -qq --no-install-recommends nginx-light openssl ||
+                apt-get install -y -qq --no-install-recommends nginx openssl; } ||
+            die "не смог поставить nginx; COMFY_AUTH=0 чтобы работать без пароля"
+    fi
+    have openssl || die "нет openssl — не из чего сделать htpasswd"
+
+    local user pass
+    if [[ "$COMFY_AUTH" == "auto" ]]; then
+        # Пароль рождается здесь и нигде не хранится, кроме /root/ltx-auth (600).
+        # Ноутбук забирает его по SSH — в env пода секрета нет.
+        user="${COMFY_AUTH_USER:-ltx}"
+        pass="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 28)"
+        printf '%s:%s\n' "$user" "$pass" >/root/ltx-auth
+        chmod 600 /root/ltx-auth
+    else
+        user="${COMFY_AUTH%%:*}"
+        pass="${COMFY_AUTH#*:}"
+    fi
+
+    printf '%s:%s\n' "$user" "$(openssl passwd -apr1 "$pass")" >/etc/nginx/ltx.htpasswd
+    chmod 640 /etc/nginx/ltx.htpasswd
+
+    cat >/etc/nginx/conf.d/ltx.conf <<EOF
+map \$http_upgrade \$ltx_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen ${PORT};
+    server_name _;
+    client_max_body_size 1024m;
+
+    auth_basic "ltx";
+    auth_basic_user_file /etc/nginx/ltx.htpasswd;
+
+    location / {
+        proxy_pass http://127.0.0.1:$((PORT + 1));
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$ltx_connection;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+}
+EOF
+
+    rm -f /etc/nginx/sites-enabled/default
+    nginx -t >/dev/null 2>&1 || die "nginx не принял /etc/nginx/conf.d/ltx.conf"
+    if pgrep -x nginx >/dev/null 2>&1; then
+        nginx -s reload || die "nginx не перезагрузился"
+    else
+        nginx || die "nginx не стартовал"
+    fi
+    log "comfy: ${PORT} -> 127.0.0.1:$((PORT + 1)) с basic auth (пользователь ${user})"
+}
+
+start_reverse_tunnel() {
+    local target_port="$1"
+    [[ -n "${TUNNEL_HOST:-}" ]] || return 0
+
+    local local_port="${TUNNEL_LOCAL_PORT:-8189}" user="${TUNNEL_USER:-dev}"
+
+    if ! have ssh; then
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends openssh-client ||
+            die "нет ssh-клиента — туннель до пода Qwen не поднять"
+    fi
+
+    install -d -m 700 /root/.ssh
+    cat >/usr/local/bin/ltx-tunnel <<EOF
+#!/bin/sh
+# Ключ кладёт ltxctl по SSH уже после старта пода: в env его нет.
+# Пока ключа нет — просто ждём, ничего не логируя.
+while :; do
+    [ -s /root/.ssh/id_ltx_tunnel ] || { sleep 5; continue; }
+    ssh -N -i /root/.ssh/id_ltx_tunnel -p ${TUNNEL_PORT:-22} \
+        -o BatchMode=yes -o ExitOnForwardFailure=yes \
+        -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+        -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile=/root/.ssh/ltx_known_hosts \
+        -R 127.0.0.1:${local_port}:127.0.0.1:${target_port} \
+        ${user}@${TUNNEL_HOST}
+    sleep 5
+done
+EOF
+    chmod 700 /usr/local/bin/ltx-tunnel
+    nohup /usr/local/bin/ltx-tunnel >>/workspace/tunnel.log 2>&1 &
+    log "туннель: здешний 127.0.0.1:${target_port} -> 127.0.0.1:${local_port} на ${TUNNEL_HOST} (ждёт ключ)"
+}
